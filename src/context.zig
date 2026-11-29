@@ -2373,12 +2373,16 @@ pub fn Context(comptime cfg: config_mod.Config) type {
 
         /// True only when bare Escape should open Zinc's Settings overlay rather
         /// than being sent to the shell/app (completion pagers, running commands,
-        /// typed prompt input, alt-screen, mouse/DECCKM apps, or Indium layers).
+        /// typed prompt input, alt-screen, mouse apps, or Indium layers).
+        /// DECCKM is deliberately NOT a signal: zsh's ZLE (and other line
+        /// editors) emit terminfo `smkx` (`CSI ?1h`) for the whole time the
+        /// prompt is idle, so gating on it disabled bare Esc for every zsh
+        /// user. Full-screen apps are already caught by alt-screen/mouse.
         pub fn canOpenMenuOnBareEscape(self: *const Self) bool {
             if (!cfg.indium) return false;
             if (self.alt_active) return false;
             if (self.indium.layers.items.len > 0) return false;
-            if (self.mouse_mode != .off or self.decckm) return false;
+            if (self.mouse_mode != .off) return false;
             if (self.seen_semantic_prompt) {
                 if (!self.in_prompt) return false;
                 if (self.prompt_input_row) |ir| {
@@ -3782,6 +3786,29 @@ test "canOpenMenuOnBareEscape yields to pagers, commands, and typed input" {
 
     // Active running command (133;C): Esc goes to foreground process.
     ctx.parse("\x1b]133;C\x07");
+    try std.testing.expect(!ctx.canOpenMenuOnBareEscape());
+}
+
+test "canOpenMenuOnBareEscape allows zsh prompt with keypad transmit mode" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // zsh ZLE: prompt + smkx (DECCKM + DECKPAM), no OSC 133 integration.
+    ctx.parse("user@host ~ % \x1b[?1h\x1b=");
+    try std.testing.expect(ctx.decckm);
+    try std.testing.expect(ctx.canOpenMenuOnBareEscape());
+
+    // Same with OSC 133 marks (e.g. shell integration on zsh).
+    ctx.parse("\r\n\x1b]133;A\x07% \x1b]133;B\x07\x1b[?1h\x1b=");
+    try std.testing.expect(ctx.canOpenMenuOnBareEscape());
+
+    // Mouse-reporting app still keeps Esc.
+    ctx.parse("\x1b[?1000h");
+    try std.testing.expect(!ctx.canOpenMenuOnBareEscape());
+    ctx.parse("\x1b[?1000l");
+
+    // Alt-screen app (vim, less) still keeps Esc.
+    ctx.parse("\x1b[?1049h");
     try std.testing.expect(!ctx.canOpenMenuOnBareEscape());
 }
 
