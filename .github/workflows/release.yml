@@ -98,11 +98,6 @@ jobs:
           tar -C .release -czf "$RELEASE_NAME.tar.gz" "$RELEASE_NAME"
           cp "$RELEASE_NAME.tar.gz" zinc-latest.tar.gz
 
-      - name: Checksums
-        run: |
-          cd bins
-          sha256sum *.tar.gz > SHA256SUMS
-
       - name: Publish GitHub release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
@@ -111,11 +106,10 @@ jobs:
             zinc-${{ env.TAG }}.tar.gz
             zinc-latest.tar.gz
             bins/*.tar.gz
-            bins/SHA256SUMS
           generate_release_notes: true
 
       - name: Attach binaries to existing release
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" bins/*.tar.gz bins/SHA256SUMS --clobber
+        run: gh release upload "$TAG" bins/*.tar.gz --clobber
