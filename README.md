@@ -208,6 +208,17 @@ paru -S zinc-term-git
 yay -S zinc-term-git
 ```
 
+### Nix
+
+A Cachix binary cache is available. Just type `y` in the extra-subsituters and extra-public-keys sections of installation.
+
+```
+nix run github:Mvkweb/zinc
+nix profile add github:Mvkweb/zinc 
+```
+
+If you wanna do this the declarative way, go read the nix docs
+
 ### From source
 
 To install for your user only (no root required):
