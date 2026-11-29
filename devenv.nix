@@ -9,4 +9,9 @@
     hicolor-icon-theme
   ];
 
+  cachix = {
+    enable = true;
+    push = "zinc-term";
+    pull = ["zinc-term"];
+  };
 }
