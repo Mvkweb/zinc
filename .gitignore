@@ -24,3 +24,18 @@ scripts/
 *.tar.gz
 *.log
 PKGBUILD/zinc-term-git/zinc-term-git
+
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+
+# direnv
+.direnv
+
+# pre-commit
+.pre-commit-config.yaml
+
+# nix
+result
+result-*
