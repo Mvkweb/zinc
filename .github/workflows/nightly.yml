@@ -90,9 +90,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd bins
-          sha256sum *.tar.gz > SHA256SUMS
-          cd ..
           # Move the tag to this commit, then replace assets in place so the
           # download URLs never 404 between builds.
           git tag -f nightly "$GITHUB_SHA"
@@ -101,6 +98,6 @@ jobs:
             gh release create nightly --prerelease --title "Nightly" \
               --notes "Rolling build of main. Rebuilt on every push."
           fi
-          gh release upload nightly bins/*.tar.gz bins/SHA256SUMS --clobber
+          gh release upload nightly bins/*.tar.gz --clobber
           gh release edit nightly --prerelease \
             --notes "Rolling build of main at ${GITHUB_SHA::7}. Rebuilt on every push."
