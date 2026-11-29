@@ -1,0 +1,105 @@
+name: Nightly binaries
+
+# Every push to main rebuilds the rolling `nightly` prerelease with fresh
+# Linux binaries. Asset names never change, so a -nightly-bin package can
+# point at a fixed URL and read the real version from the VERSION file.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags for git describe
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig-dev
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: |
+          # Same scheme as zinc-term-git: 0.2.1.r38.g92cc9de. --match keeps
+          # the rolling `nightly` tag out of the version.
+          VERSION=$(git describe --long --tags --abbrev=7 --match 'v*' | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          zig build \
+            -Doptimize=ReleaseSafe \
+            -Dcpu=baseline \
+            -Dversion="$VERSION" \
+            --prefix "$PWD/stage"
+
+      - name: Package
+        run: |
+          NAME="zinc-nightly-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$NAME"
+          cp -a stage/. "dist/$NAME/"
+          cp LICENSE THIRD_PARTY.md "dist/$NAME/"
+          echo "$VERSION" > "dist/$NAME/VERSION"
+          tar -C dist -czf "$NAME.tar.gz" "$NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.arch }}
+          path: zinc-nightly-linux-*.tar.gz
+
+  publish:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: bins
+
+      - name: Update rolling nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd bins
+          sha256sum *.tar.gz > SHA256SUMS
+          cd ..
+          # Move the tag to this commit, then replace assets in place so the
+          # download URLs never 404 between builds.
+          git tag -f nightly "$GITHUB_SHA"
+          git push -f origin nightly
+          if ! gh release view nightly >/dev/null 2>&1; then
+            gh release create nightly --prerelease --title "Nightly" \
+              --notes "Rolling build of main. Rebuilt on every push."
+          fi
+          gh release upload nightly bins/*.tar.gz bins/SHA256SUMS --clobber
+          gh release edit nightly --prerelease \
+            --notes "Rolling build of main at ${GITHUB_SHA::7}. Rebuilt on every push."

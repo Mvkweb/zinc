@@ -1,35 +1,120 @@
 name: Create release
 
+# Tag push (v*): source tarball + prebuilt Linux binaries on one release.
+# Manual run: backfill binaries onto an existing tag's release (the source
+# tarball is left untouched so AUR source checksums stay valid).
+
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach binaries to (e.g. v0.2.1)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: 0.17.1
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
-
-    permissions:
-      contents: write
-
-    env:
-      RELEASE_NAME: zinc-${{ github.ref_name }}
-
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
 
-      - name: Build release archive
+      - name: Install build dependencies
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libfreetype-dev libfontconfig-dev
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: |
+          VERSION="${TAG#v}"
+          zig build \
+            -Doptimize=ReleaseSafe \
+            -Dcpu=baseline \
+            -Dversion="$VERSION" \
+            --prefix "$PWD/stage"
+
+      - name: Package
+        run: |
+          VERSION="${TAG#v}"
+          NAME="zinc-${TAG}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$NAME"
+          cp -a stage/. "dist/$NAME/"
+          cp LICENSE THIRD_PARTY.md "dist/$NAME/"
+          echo "$VERSION" > "dist/$NAME/VERSION"
+          tar -C dist -czf "$NAME.tar.gz" "$NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.arch }}
+          path: zinc-*-linux-*.tar.gz
+
+  publish:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: bins
+
+      - name: Build source archive
+        if: github.event_name == 'push'
+        run: |
+          RELEASE_NAME="zinc-${TAG}"
           mkdir -p ".release/$RELEASE_NAME"
-          rsync -av --exclude={'.*','zig-cache','zig-out','references','scratch'} . ".release/$RELEASE_NAME"
+          rsync -av --exclude={'.*','zig-cache','zig-out','references','scratch','bins'} . ".release/$RELEASE_NAME"
           tar -C .release -czf "$RELEASE_NAME.tar.gz" "$RELEASE_NAME"
           cp "$RELEASE_NAME.tar.gz" zinc-latest.tar.gz
 
+      - name: Checksums
+        run: |
+          cd bins
+          sha256sum *.tar.gz > SHA256SUMS
+
       - name: Publish GitHub release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ${{ env.RELEASE_NAME }}.tar.gz
+            zinc-${{ env.TAG }}.tar.gz
             zinc-latest.tar.gz
+            bins/*.tar.gz
+            bins/SHA256SUMS
           generate_release_notes: true
+
+      - name: Attach binaries to existing release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" bins/*.tar.gz bins/SHA256SUMS --clobber
