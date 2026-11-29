@@ -64,7 +64,8 @@ jobs:
           NAME="zinc-${TAG}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$NAME"
           cp -a stage/. "dist/$NAME/"
-          cp LICENSE THIRD_PARTY.md "dist/$NAME/"
+          # THIRD_PARTY.md only exists from v0.2.2 on; older tags lack it.
+          for f in LICENSE THIRD_PARTY.md; do if [ -f "$f" ]; then cp "$f" "dist/$NAME/"; fi; done
           echo "$VERSION" > "dist/$NAME/VERSION"
           tar -C dist -czf "$NAME.tar.gz" "$NAME"
 
