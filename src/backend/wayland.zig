@@ -526,7 +526,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// compositor speaks value120 (then it owns scrolling, and the
         /// legacy axis path stands down to avoid double steps).
         axis_accum: i32 = 0,
+        /// Whole-notch accumulator for app mouse wheel reports. Kept separate
+        /// from axis_accum so scroll-step (a scrollback setting) never turns
+        /// one physical notch into five app wheel events.
+        axis_notch_accum: i32 = 0,
         axis_has_v120: bool = false,
+        /// Legacy axis values are held until wl_pointer.frame so a paired
+        /// value120 event can replace them instead of emitting a second step.
+        /// Compositors without frame events keep the immediate legacy path.
+        mouse_axis_pending: i32 = 0,
+        pointer_has_frame: bool = false,
         flow: flow_mod.Flow = .{},
         last_click_time: u32 = 0,
         last_click_col: u16 = 0,
@@ -6545,6 +6554,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     P.core.pointer,
                     @as(?*anyopaque, null),
                 ));
+                // wl_pointer.frame exists from version 5. Detect it up front
+                // so the first scroll notch can be coalesced too, instead of
+                // waiting for a frame callback that may arrive after the
+                // first axis/value120 pair has already been reported.
+                self.pointer_has_frame = c.wl_proxy_get_version(@ptrCast(self.pointer)) >= 5;
                 self.pbl = PointerListener{
                     .enter = appOnPointerEnter,
                     .leave = appOnPointerLeave,
@@ -7059,8 +7073,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.cursor_shape = want_shape;
         }
 
-        /// Encode one mouse event for the app (DECSET 1000/1002/1003 +
-        /// SGR 1006). `code`: 0/1/2 buttons, 3 release, 64/65 wheel.
+        /// Encode one mouse event for the app (DECSET 9/1000/1002/1003 +
+        /// SGR 1006). `code` is the original button code even on release;
+        /// SGR keeps it and X10 rewrites it to Cb=3.
         fn reportMouse(self: *Self, code: u8, pressed: bool, motion: bool, col: u16, row: u16) void {
             const mods = self.currentMods();
             var out: [32]u8 = undefined;
@@ -7089,13 +7104,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // rather than strand the capture (re-enter starts clean).
             self.sb_dragging = false;
             self.sel_drag = false;
-            // Mouse-aware apps need button-up on surface leave.
-            if (self.ctx.mouse_mode != .off and self.mouse_buttons != 0) {
+            self.mouse_axis_pending = 0;
+            // Mouse-aware apps need button-up on surface leave (except in
+            // X10 compatibility mode, which has no release report). Send the
+            // original button code so tcell v3 can clear its held-button
+            // state; a bare Cb=3 release leaves the button stuck down.
+            if (self.ctx.mouse_mode != .off and self.mouse_buttons != 0 and mouse_mod.reportsRelease(self.ctx.mouse_mode)) {
                 const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
                 var held = self.mouse_buttons;
                 while (held != 0) {
+                    const code: u8 = if (held & 1 != 0) 0 else if (held & 2 != 0) 2 else 1;
                     held &= held - 1;
-                    self.reportMouse(3, false, false, cc.col, cc.row);
+                    self.reportMouse(code, false, false, cc.col, cc.row);
                 }
             }
             self.mouse_buttons = 0;
@@ -7243,9 +7263,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.clearHover();
                 self.refreshCursor();
                 const want = switch (self.ctx.mouse_mode) {
-                    .x10, .button_event => self.mouse_buttons != 0,
+                    // X10 compatibility (9) and normal tracking (1000) are
+                    // press/release-only; drag/any-event modes report motion.
+                    .x10, .normal, .off, .sgr => false,
+                    .button_event => self.mouse_buttons != 0,
                     .any_event => true,
-                    .off, .sgr => false,
                 };
                 if (want) {
                     const cc = self.ptrCell(sx, sy);
@@ -7467,11 +7489,23 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 };
                 const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
                 if (state == 1) {
+                    // Compositors may repeat a press while a button is held;
+                    // only the 0 -> 1 transition is a click for the app.
+                    if (self.mouse_buttons & bit != 0) return;
                     self.mouse_buttons |= bit;
                     self.reportMouse(code, true, false, cc.col, cc.row);
                 } else {
+                    // Likewise ignore a stray release whose press we never
+                    // saw. X10 compatibility (DECSET 9) has no release report.
+                    if (self.mouse_buttons & bit == 0) return;
                     self.mouse_buttons &= ~bit;
-                    self.reportMouse(3, false, false, cc.col, cc.row);
+                    if (mouse_mod.reportsRelease(self.ctx.mouse_mode)) {
+                        // Keep the original button code: SGR release must name
+                        // the button that went up, or tcell v3 (lazygit)
+                        // leaves it marked as held and later motion looks
+                        // like a drag/click.
+                        self.reportMouse(code, false, false, cc.col, cc.row);
+                    }
                 }
                 return;
             }
@@ -7635,9 +7669,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             if (self.ctx.mouse_mode != .off and !mods.shift) {
                 // Wheel to the app: 64 up, 65 down (press only). Wayland
-                // vertical value > 0 scrolls content down.
-                const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
-                self.reportMouse(if (value > 0) 65 else 64, true, false, cc.col, cc.row);
+                // vertical value > 0 scrolls content down. With frame events
+                // available, hold until the frame ends: a paired value120
+                // event in the same frame will replace this report.
+                if (self.pointer_has_frame) {
+                    self.mouse_axis_pending += value;
+                } else {
+                    const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+                    self.reportMouse(if (value > 0) 65 else 64, true, false, cc.col, cc.row);
+                }
                 return;
             }
             if (self.ctx.alt_active) return; // app owns the screen
@@ -7659,8 +7699,17 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn appOnPointerFrame(data: ?*anyopaque, pointer: ?*P.Pointer) callconv(.c) void {
-            _ = data;
             _ = pointer;
+            const self: *Self = @ptrCast(@alignCast(data));
+            self.pointer_has_frame = true;
+            // No value120 in this frame: the buffered legacy axis is the
+            // only scroll report, so emit it once here.
+            if (!self.axis_has_v120 and self.mouse_axis_pending != 0) {
+                const value = self.mouse_axis_pending;
+                self.mouse_axis_pending = 0;
+                const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+                self.reportMouse(if (value > 0) 65 else 64, true, false, cc.col, cc.row);
+            }
         }
 
         fn appOnPointerAxisSource(data: ?*anyopaque, pointer: ?*P.Pointer, axis_source: u32) callconv(.c) void {
@@ -7677,6 +7726,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Gesture ended (finger lifted): drop the sub-notch remainder
             // so the next gesture starts clean instead of inheriting drift.
             self.axis_accum = 0;
+            self.axis_notch_accum = 0;
         }
 
         fn appOnPointerAxisDiscrete(data: ?*anyopaque, pointer: ?*P.Pointer, axis: u32, discrete: i32) callconv(.c) void {
@@ -7697,6 +7747,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // proportionally; the legacy axis path stands down after this
             // so nothing ever steps twice).
             self.axis_has_v120 = true;
+            // A legacy axis event earlier in this frame is superseded.
+            self.mouse_axis_pending = 0;
             // Wheel notch over the tab strip cycles tabs (touchpad streams
             // below a full notch are ignored here).
             if (self.tabLayout()) |tl| {
@@ -7707,6 +7759,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     return;
                 }
             }
+            // Two independent accumulators: whole notches for app mouse
+            // reports and zoom, scrollback rows for local scrolling. The
+            // latter scales with scroll-step; the former must not, or one
+            // wheel notch becomes several click events in a TUI.
+            const notches = scrollbar_mod.consume120(&self.axis_notch_accum, value120, 1);
+            const step: u32 = @max(1, self.wheel_step);
+            const rows = scrollbar_mod.consume120(&self.axis_accum, value120, step);
             const mods = self.currentMods();
             if (cfg.indium and self.menu.open) {
                 const bx: i32 = self.ptrPxX(self.ptr_sx);
@@ -7719,24 +7778,21 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const bx: i32 = self.ptrPxX(self.ptr_sx);
                 const by: i32 = self.ptrPxY(self.ptr_sy);
                 if (self.indiumHitTest(bx, by)) |hit| {
-                    const step_i: u32 = @max(1, self.wheel_step);
-                    const rows_i = scrollbar_mod.consume120(&self.axis_accum, value120, step_i);
-                    if (rows_i != 0) {
+                    if (rows != 0) {
                         var wbuf: [64]u8 = undefined;
-                        self.queuePtyOut(indium_mod.formatEventWheel(&wbuf, hit.id, hit.lx, hit.ly, rows_i, self.indiumModMask()));
+                        self.queuePtyOut(indium_mod.formatEventWheel(&wbuf, hit.id, hit.lx, hit.ly, rows, self.indiumModMask()));
                     }
                     return;
                 }
             }
-            const step: u32 = @max(1, self.wheel_step);
-            const rows = scrollbar_mod.consume120(&self.axis_accum, value120, step);
-            if (rows == 0) return; // sub-notch: still accumulating
             // Wayland value120 > 0 scrolls content down (legacy parity).
             const delta: i32 = -rows;
+            const delta_notches: i32 = -notches;
             // Ctrl+Wheel zoom: one step per notch-equivalent (up zooms
             // in, legacy parity: value120 < 0 means up, delta > 0).
             if (cfg.font_zoom and mods.ctrl and !mods.alt) {
-                if (delta > 0) {
+                if (delta_notches == 0) return;
+                if (delta_notches > 0) {
                     self.zoomIn();
                 } else {
                     self.zoomOut();
@@ -7744,15 +7800,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 return;
             }
             if (self.ctx.mouse_mode != .off and !mods.shift) {
-                // Wheel to the app: 64 up, 65 down (press only).
+                // Wheel to the app: 64 up, 65 down (press only), once per
+                // whole notch regardless of the scrollback scroll-step.
+                if (delta_notches == 0) return;
                 const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
-                const code: u8 = if (delta < 0) 65 else 64;
+                const code: u8 = if (delta_notches < 0) 65 else 64;
                 var k: usize = 0;
-                const n: usize = @intCast(@min(@abs(delta), 32));
+                const n: usize = @intCast(@min(@abs(delta_notches), 32));
                 while (k < n) : (k += 1) self.reportMouse(code, true, false, cc.col, cc.row);
                 return;
             }
             if (self.ctx.alt_active) return; // app owns the screen
+            if (rows == 0) return; // sub-notch: still accumulating
             const before = self.ctx.grid.view_offset;
             self.ctx.grid.scrollView(delta);
             if (self.ctx.grid.sb_len > 0 and self.ctx.grid.view_offset == before and delta != 0) {

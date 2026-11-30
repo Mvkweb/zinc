@@ -128,7 +128,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         bracketed_paste: bool = false,
         /// DECLRMM/IRM (CSI 4 h): shift row right on input.
         insert_mode: bool = false,
-        /// Mouse tracking (DECSET 1000/1002/1003) + SGR extend (1006).
+        /// Mouse tracking (DECSET 9/1000/1002/1003) + SGR extend (1006).
         mouse_mode: mouse_mod.MouseMode = .off,
         mouse_sgr: bool = false,
         /// Alt-screen state (DECSET 47/1047/1048/1049).
@@ -1249,9 +1249,25 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                                 self.cursor_row = @min(self.alt_saved_row, self.grid.rows -| 1);
                                 self.pending_wrap = self.alt_saved_wrap and self.alt_saved_col < self.grid.cols and self.alt_saved_row < self.grid.rows;
                             },
-                            1000 => self.mouse_mode = if (set) .x10 else .off,
-                            1002 => self.mouse_mode = if (set) .button_event else .off,
-                            1003 => self.mouse_mode = if (set) .any_event else .off,
+                            9 => {
+                                // DECSET 9 is the real X10 compatibility mode:
+                                // press-only, no release, no motion.
+                                self.mouse_mode = if (set) .x10 else .off;
+                                if (!set) self.mouse_sgr = false;
+                            },
+                            1000 => {
+                                // Normal tracking reports press AND release.
+                                self.mouse_mode = if (set) .normal else .off;
+                                if (!set) self.mouse_sgr = false;
+                            },
+                            1002 => {
+                                self.mouse_mode = if (set) .button_event else .off;
+                                if (!set) self.mouse_sgr = false;
+                            },
+                            1003 => {
+                                self.mouse_mode = if (set) .any_event else .off;
+                                if (!set) self.mouse_sgr = false;
+                            },
                             1006 => self.mouse_sgr = set,
                             1004 => self.focus_tracking = set,
                             2004 => self.bracketed_paste = set,
@@ -3071,6 +3087,15 @@ test "decset cursor visibility + mouse modes" {
     try std.testing.expectEqual(mouse_mod.MouseMode.button_event, ctx.mouse_mode);
     ctx.parse("\x1b[?1002l");
     try std.testing.expectEqual(mouse_mod.MouseMode.off, ctx.mouse_mode);
+    try std.testing.expect(!ctx.mouse_sgr); // no sticky encoding into the next app
+    // DECSET 1000 is normal tracking (press+release); DECSET 9 is the
+    // press-only X10 compatibility mode.
+    ctx.parse("\x1b[?1000h");
+    try std.testing.expectEqual(mouse_mod.MouseMode.normal, ctx.mouse_mode);
+    try std.testing.expect(mouse_mod.reportsRelease(ctx.mouse_mode));
+    ctx.parse("\x1b[?1000l\x1b[?9h");
+    try std.testing.expectEqual(mouse_mod.MouseMode.x10, ctx.mouse_mode);
+    try std.testing.expect(!mouse_mod.reportsRelease(ctx.mouse_mode));
 }
 
 test "decscusr cursor style override" {
