@@ -1949,13 +1949,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         }
 
         fn defaultAnsi() [16]u32 {
-            // foot default palette (Zenburn-derived).
-            return .{
-                0x222222, 0xCC9393, 0x7F9F7F, 0xD0BF8F,
-                0x6CA0A3, 0xDC8CC3, 0x93E0E3, 0xDCDCCC,
-                0x666666, 0xDCA3A3, 0xBFEBBF, 0xF0DFAF,
-                0x8CD0D3, 0xFCACE3, 0xB3FFFF, 0xFFFFFF,
-            };
+            return cfg.ansi;
         }
 
         fn linefeed(self: *Self) void {
@@ -3206,6 +3200,15 @@ test "modifyOtherKeys query leaves no underline" {
             try std.testing.expect(c.ul_style == .none);
         }
     }
+}
+
+test "ansi palette initializes from config defaults" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    try std.testing.expectEqual(@as(u32, 0x45475A), ctx.palette[0]);
+    try std.testing.expectEqual(@as(u32, 0xBAC2DE), ctx.palette[7]);
+    try std.testing.expectEqual(@as(u32, 0x585B70), ctx.palette[8]);
+    try std.testing.expectEqual(@as(u32, 0xA6ADC8), ctx.palette[15]);
 }
 
 test "osc 4 and osc 10/11/12 dynamic palette" {

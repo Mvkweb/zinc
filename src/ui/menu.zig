@@ -5,7 +5,7 @@
 //! - Preserves the centered `30` `zinc` animated Bayer hero + `DitherTabs` pill bar
 //!   with GPU-accelerated Bayer switches (`560ms` radial click ripples) and TTY
 //!   wallpaper-derived theme (`Theme.fromTerminal`).
-//! - Exposes all `config-version = 9` settings across 5 clean categories (`Look`,
+//! - Exposes all `config-version = 10` settings across 5 clean categories (`Look`,
 //!   `Cursor`, `Scroll`, `Editors`, `Window`), emitting atomic config writes so
 //!   the existing kernel `inotify` watcher (`config_fd`) live-reloads changes
 //!   with zero polling.
@@ -3562,7 +3562,7 @@ pub const Menu = struct {
         });
         try appendDinkieIconGpu(gpa, instances, card_vis, rc.x + 19, rc.y + 19, 2, DINKIE_RESTORE, if (armed or reset_hov) th.danger else th.tab_fg, ga);
         try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Confirm Reset" else "Restore Defaults", rc.x + 58, rc.y + 13, rc.w - 70, if (armed or reset_hov) th.danger else th.title_fg, .bold, atlas_size, ga);
-        try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Click again to overwrite" else "Reset config-version = 9", rc.x + 58, rc.y + 35, rc.w - 70, th.muted_fg, .regular, atlas_size, ga);
+        try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Click again to overwrite" else "Reset config-version = 10", rc.x + 58, rc.y + 35, rc.w - 70, th.muted_fg, .regular, atlas_size, ga);
 
         // 4. Bottom Borderless Polaris Credits Card (`about-credits-card` with Dinkie pixel heart).
         const cr = Box{ .x = ab.credits.x, .y = ab.credits.y + y_off_i, .w = ab.credits.w, .h = ab.credits.h };
@@ -4100,7 +4100,7 @@ pub const Menu = struct {
             software.fillRoundedRectPremult(buf, W, H, ab.reset_card.x + 12, ab.reset_card.y + 14, 36, 36, 10, th.icon_bg, 255, 0, 0, false, null);
             blitDinkieCpu(buf, W, H, ab.reset_card.x + 19, ab.reset_card.y + 19, 2, DINKIE_RESTORE, if (self.reset_armed_ms > 0) th.danger else th.tab_fg);
             blitTextBoundCpu(buf, W, H, atlas, glyphs, if (self.reset_armed_ms > 0) "Confirm Reset" else "Restore Defaults", ab.reset_card.x + 58, ab.reset_card.y + 13, ab.reset_card.w - 70, th.title_fg, .bold);
-            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Reset config-version = 9", ab.reset_card.x + 58, ab.reset_card.y + 35, ab.reset_card.w - 70, th.muted_fg, .regular);
+            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Reset config-version = 10", ab.reset_card.x + 58, ab.reset_card.y + 35, ab.reset_card.w - 70, th.muted_fg, .regular);
             software.fillRoundedRectPremult(buf, W, H, ab.credits.x, ab.credits.y, ab.credits.w, ab.credits.h, 14, th.tile_bg, 255, 0, 0, false, null);
             software.fillRoundedRectPremult(buf, W, H, ab.credits.x + 12, ab.credits.y + 14, 36, 36, 10, th.icon_bg, 255, 0, 0, false, null);
             blitDinkieCpu(buf, W, H, ab.credits.x + 19, ab.credits.y + 18, 2, DINKIE_HEART, th.accent_hi);

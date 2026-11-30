@@ -57,10 +57,19 @@ pub const Config = struct {
     alt_pad_x: u32 = 0,
     alt_pad_y: u32 = 0,
 
-    // Theme (dark bg, soft white fg; ANSI palette matches foot defaults).
+    // Theme (dark bg, soft white fg; ANSI palette is Catppuccin Mocha).
     bg: u32 = 0x0B0F11,
     fg: u32 = 0xDCDCCC,
     cursor_color: u32 = 0xDCDCCC,
+    /// Default 16-color ANSI palette: regular 0-7, bright 0-7.
+    /// Individual entries can be overridden at runtime with regular0..bright7
+    /// (or color0..color15) keys in the config file.
+    ansi: [16]u32 = .{
+        0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF,
+        0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE,
+        0x585B70, 0xF38BA8, 0xA6E3A1, 0xF9E2AF,
+        0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xA6ADC8,
+    },
     // Selection: two flat colors (Ghostty-style), readable on any content.
     selection_bg: u32 = 0xDCDCCC,
     selection_fg: u32 = 0x0B0F11,

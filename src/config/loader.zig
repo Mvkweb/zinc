@@ -12,7 +12,7 @@ pub const RuntimeConfig = parser.RuntimeConfig;
 /// Checklist for a new key: parser arm + RuntimeConfig field + template
 /// entry + template test asserts + bump here. Guard tests below enforce
 /// everything except the bump itself.
-pub const CURRENT_CONFIG_VERSION: u32 = 9;
+pub const CURRENT_CONFIG_VERSION: u32 = 10;
 
 /// True when content predates CURRENT_CONFIG_VERSION (a missing or
 /// unparseable stamp counts as v0). Pure helper for headless tests.
@@ -38,7 +38,7 @@ pub const DEFAULT_CONFIG_TEMPLATE =
     \\# still require a new window.
     \\# When new settings ship, Zinc writes an updated reference file to
     \\# config.new next to this file without changing your config.
-    \\config-version = 9
+    \\config-version = 10
     \\
     \\# Shell
     \\# Command or binary to run, such as "fish" or "/bin/zsh".
@@ -89,6 +89,27 @@ pub const DEFAULT_CONFIG_TEMPLATE =
     \\selection-foreground = #0b0f11
     \\cursor-color = #dcdccc
     \\link-color = #8cd0d3
+    \\
+    \\# ANSI palette (hex format: #RRGGBB). 0-7 are regular, 8-15 bright.
+    \\# color0..color15 are accepted as aliases for regular0..bright7.
+    \\# OSC 4 changes from applications take precedence until the matching
+    \\# key changes here.
+    \\regular0 = #45475a
+    \\regular1 = #f38ba8
+    \\regular2 = #a6e3a1
+    \\regular3 = #f9e2af
+    \\regular4 = #89b4fa
+    \\regular5 = #f5c2e7
+    \\regular6 = #94e2d5
+    \\regular7 = #bac2de
+    \\bright0 = #585b70
+    \\bright1 = #f38ba8
+    \\bright2 = #a6e3a1
+    \\bright3 = #f9e2af
+    \\bright4 = #89b4fa
+    \\bright5 = #f5c2e7
+    \\bright6 = #94e2d5
+    \\bright7 = #a6adc8
     \\
     \\# Background opacity from 0.0 (transparent) to 1.0 (opaque).
     \\background-opacity = 0.78
@@ -309,8 +330,9 @@ test "needsMigration stamps" {
     try std.testing.expect(needsMigration("config-version = 6\n"));
     try std.testing.expect(needsMigration("config-version = 7\n"));
     try std.testing.expect(needsMigration("config-version = 8\n"));
+    try std.testing.expect(needsMigration("config-version = 9\n"));
     try std.testing.expect(needsMigration("config-version = banana\n"));
-    try std.testing.expect(!needsMigration("config-version = 9\n"));
+    try std.testing.expect(!needsMigration("config-version = 10\n"));
     try std.testing.expect(!needsMigration("# c\nconfig_version = 99\n"));
     try std.testing.expect(!needsMigration(DEFAULT_CONFIG_TEMPLATE));
 }
@@ -363,12 +385,14 @@ test "outdated config writes config.new once, leaves config alone" {
     var nbuf: [8192]u8 = undefined;
     const nlen = H.readAll(tnew.ptr, &nbuf);
     try std.testing.expect(nlen > 0);
-    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "config-version = 9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "config-version = 10") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "session-inherit-cwd") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "find-match-numbers") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "cursor-glide") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "window-width") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "window-size") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "regular0 = #45475a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "bright7 = #a6adc8") != null);
     var cbuf: [256]u8 = undefined;
     const clen = H.readAll(tcfg.ptr, &cbuf);
     try std.testing.expectEqualStrings("background = #0b0f11\n", cbuf[0..clen]);
@@ -408,7 +432,8 @@ test "template documents every supported key" {
         "smooth-scroll-ms",    "scroll-step",             "selection-single-cell", "find-match-numbers",   "find-number-scale",
         "editor-command",      "editor-command-terminal", "dir-cd-mod",            "dir-open-mod",         "dir-cd-ls",
         "shell",               "login-shell",             "window-width",          "window-height",        "window-size",
-        "session-inherit-cwd", "config-version",
+        "session-inherit-cwd", "config-version",          "regular0",              "regular7",             "bright0",
+        "bright7",             "color0",                  "color15",
     };
     for (keys) |k| {
         try std.testing.expect(std.mem.indexOf(u8, DEFAULT_CONFIG_TEMPLATE, k) != null);

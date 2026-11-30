@@ -52,4 +52,5 @@ A list of what zinc does.
 
 * **Config file.** Settings live in `~/.config/zinc/config` with simple `key = value` lines. Zinc creates it on first launch.
 * **Live reload.** Saving the config applies colors, cursor, animation, padding, font size and text rendering right away. Shell, font family and decorations need a new window.
+* **ANSI palette.** `regular0`..`regular7` and `bright0`..`bright7` (aliases: `color0`..`color15`) set the 16 terminal colors; unset entries keep the Catppuccin Mocha defaults.
 * **Install and uninstall.** `zig build -Doptimize=ReleaseSafe --prefix ~/.local` installs it. `zig build uninstall --prefix ~/.local` removes it.

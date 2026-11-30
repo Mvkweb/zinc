@@ -29,6 +29,9 @@ pub const RuntimeConfig = struct {
     selection_fg: ?u32 = null,
     cursor_color: ?u32 = null,
     link_color: ?u32 = null,
+    /// ANSI palette overrides. 0-7 are regular0..7, 8-15 are bright0..7.
+    /// null entries keep the compile-time palette default.
+    ansi: [16]?u32 = @splat(null),
     bg_opacity: ?u8 = null,
     cursor_style: ?CursorStyle = null,
     cursor_blink: ?bool = null,
@@ -155,6 +158,40 @@ fn trimQuotes(val: []const u8) []const u8 {
     return s;
 }
 
+/// Map ANSI palette key names to indices 0-15. Accepts `regular0`..`regular7`,
+/// `bright0`..`bright7`, and `color0`..`color15` (hyphens/underscores allowed).
+fn ansiPaletteIndex(raw: []const u8) ?usize {
+    var buf: [16]u8 = undefined;
+    var n: usize = 0;
+    for (raw) |ch| {
+        if (ch == '-' or ch == '_') continue;
+        if (n == buf.len) return null;
+        buf[n] = ch;
+        n += 1;
+    }
+    const key = buf[0..n];
+    const families = [_]struct { prefix: []const u8, base: usize, count: usize }{
+        .{ .prefix = "regular", .base = 0, .count = 8 },
+        .{ .prefix = "bright", .base = 8, .count = 8 },
+        .{ .prefix = "color", .base = 0, .count = 16 },
+    };
+    for (families) |f| {
+        if (key.len <= f.prefix.len) continue;
+        if (!std.ascii.eqlIgnoreCase(key[0..f.prefix.len], f.prefix)) continue;
+        var offset: usize = 0;
+        var valid = true;
+        for (key[f.prefix.len..]) |digit| {
+            if (digit < '0' or digit > '9') {
+                valid = false;
+                break;
+            }
+            offset = offset * 10 + (digit - '0');
+        }
+        if (valid and offset < f.count) return f.base + offset;
+    }
+    return null;
+}
+
 pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) void {
     var line_it = std.mem.splitScalar(u8, content, '\n');
     while (line_it.next()) |raw_line| {
@@ -206,6 +243,8 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             if (parseColor(val)) |c| cfg.cursor_color = c;
         } else if (std.ascii.eqlIgnoreCase(key, "link-color") or std.ascii.eqlIgnoreCase(key, "link_color")) {
             if (parseColor(val)) |c| cfg.link_color = c;
+        } else if (ansiPaletteIndex(key)) |idx| {
+            if (parseColor(val)) |c| cfg.ansi[idx] = c;
         } else if (std.ascii.eqlIgnoreCase(key, "background-opacity") or std.ascii.eqlIgnoreCase(key, "opacity") or std.ascii.eqlIgnoreCase(key, "background_opacity")) {
             if (parseOpacity(val)) |o| cfg.bg_opacity = o;
         } else if (std.ascii.eqlIgnoreCase(key, "cursor-style") or std.ascii.eqlIgnoreCase(key, "cursor_style")) {
@@ -347,6 +386,30 @@ test "parse color formats" {
     try std.testing.expectEqual(@as(?u32, 0xDCDCCC), parseColor("DCDCCC"));
     try std.testing.expectEqual(@as(?u32, 0xFFFFFF), parseColor("#fff"));
     try std.testing.expectEqual(@as(?u32, 0x112233), parseColor("#123"));
+}
+
+test "parse ANSI palette keys" {
+    const text =
+        \\regular0 = #45475a
+        \\regular7 = bac2de
+        \\bright0 = 585b70
+        \\bright7 = #a6adc8 # lavender
+        \\color4 = 0x89b4fa
+        \\color14 = #abcdef
+        \\regular8 = #ffffff
+        \\bright9 = #ffffff
+        \\color16 = #ffffff
+    ;
+    var cfg = RuntimeConfig{};
+    defer cfg.deinit(std.testing.allocator);
+    parse(text, &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 0x45475A), cfg.ansi[0]);
+    try std.testing.expectEqual(@as(?u32, 0xBAC2DE), cfg.ansi[7]);
+    try std.testing.expectEqual(@as(?u32, 0x585B70), cfg.ansi[8]);
+    try std.testing.expectEqual(@as(?u32, 0xA6ADC8), cfg.ansi[15]);
+    try std.testing.expectEqual(@as(?u32, 0x89B4FA), cfg.ansi[4]);
+    try std.testing.expectEqual(@as(?u32, 0xABCDEF), cfg.ansi[14]);
+    try std.testing.expect(cfg.ansi[9] == null);
 }
 
 test "parse opacity formats" {

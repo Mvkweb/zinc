@@ -598,6 +598,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (runtime_cfg.bg) |color| ctx.bg = color;
             if (runtime_cfg.fg) |color| ctx.fg = color;
             if (runtime_cfg.cursor_color) |color| ctx.cursor_color = color;
+            for (0..16) |i| {
+                if (runtime_cfg.ansi[i]) |color| ctx.palette[i] = color;
+            }
 
             var ft_face = ft_mod.Face.init(gpa, io, px, font_path, cfg.nerd_font_path, cfg.cjk_font_path) catch {
                 ctx.deinit();
@@ -3368,6 +3371,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (old.bg != next.bg) ctx.bg = next.bg orelse cfg.bg;
             if (old.fg != next.fg) ctx.fg = next.fg orelse cfg.fg;
             if (old.cursor_color != next.cursor_color) ctx.cursor_color = next.cursor_color orelse cfg.cursor_color;
+            // Same rule for the 16 ANSI colors: leave OSC 4 overrides alone
+            // until the matching config key changes (or is removed).
+            for (0..16) |i| {
+                if (old.ansi[i] != next.ansi[i]) {
+                    ctx.palette[i] = next.ansi[i] orelse cfg.ansi[i];
+                }
+            }
         }
 
         /// Re-read the config file and apply settings that need no shell,
@@ -6862,7 +6872,12 @@ test "dnd uri-list formatting" {
 
 test "reloadConfig preserves live OSC colors unless config color changed" {
     const A = App(config_mod.full);
-    var fake_ctx = struct { bg: u32, fg: u32, cursor_color: u32 }{
+    var fake_ctx = struct {
+        bg: u32,
+        fg: u32,
+        cursor_color: u32,
+        palette: [16]u32 = @splat(0x123456),
+    }{
         .bg = 0x201012,
         .fg = 0xEDE0E0,
         .cursor_color = 0xFF8899,
@@ -6873,9 +6888,14 @@ test "reloadConfig preserves live OSC colors unless config color changed" {
     try std.testing.expectEqual(@as(u32, 0x201012), fake_ctx.bg);
     try std.testing.expectEqual(@as(u32, 0xEDE0E0), fake_ctx.fg);
     try std.testing.expectEqual(@as(u32, 0xFF8899), fake_ctx.cursor_color);
+    try std.testing.expectEqual(@as(u32, 0x123456), fake_ctx.palette[3]);
 
-    const edited = config_loader.RuntimeConfig{ .bg = 0x1A1B26, .fg = 0xDCDCCC, .cursor_color = 0xDCDCCC, .font_subpixel = false };
+    var palette: [16]?u32 = @splat(null);
+    palette[3] = 0xF9E2AF;
+    const edited = config_loader.RuntimeConfig{ .bg = 0x1A1B26, .fg = 0xDCDCCC, .cursor_color = 0xDCDCCC, .font_subpixel = false, .ansi = palette };
     A.applyReloadColors(&fake_ctx, &unchanged, &edited);
     try std.testing.expectEqual(@as(u32, 0x1A1B26), fake_ctx.bg);
     try std.testing.expectEqual(@as(u32, 0xEDE0E0), fake_ctx.fg);
+    try std.testing.expectEqual(@as(u32, 0xF9E2AF), fake_ctx.palette[3]);
+    try std.testing.expectEqual(@as(u32, 0x123456), fake_ctx.palette[2]);
 }
