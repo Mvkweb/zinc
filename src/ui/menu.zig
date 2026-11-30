@@ -4243,11 +4243,21 @@ test "menu theme derives accent from TTY palette" {
     try std.testing.expectEqual(@as(u32, Theme.mixRgb(0x050507, pal[0], 64)), th.accent_fg);
 }
 
+/// Advance like a real ~60Hz display. `step` clamps each tick to 50ms
+/// (stall protection), so one big jump would only advance 50ms.
+fn stepTo(m: *Menu, to_ms: i64) void {
+    var t = m.last_step_ms;
+    while (t < to_ms) {
+        t = @min(t + 16, to_ms);
+        _ = m.step(t);
+    }
+}
+
 test "toggleBoolSetting emits live config write and arms switch ripple" {
     var m = Menu{};
     m.openMenu(100);
     m.armClock(100);
-    _ = m.step(1700);
+    stepTo(&m, 1700);
     try std.testing.expect(m.settled());
 
     const act = m.toggleBoolSetting(.cursor_glide, 0.25, 0.75);
@@ -4260,9 +4270,9 @@ test "toggleBoolSetting emits live config write and arms switch ripple" {
     }
     try std.testing.expect(!m.snap.cursor_glide);
     try std.testing.expect(!m.settled());
-    _ = m.step(2000);
+    stepTo(&m, 2000);
     try std.testing.expect(!m.settled()); // radial ripple runs to 560ms
-    _ = m.step(2350);
+    stepTo(&m, 2350);
     try std.testing.expect(m.settled());
 }
 
@@ -4283,7 +4293,7 @@ test "choiceGroupLayout spaces proportional labels cleanly and animates glides" 
 
     m.openMenu(100);
     m.armClock(100);
-    _ = m.step(1700);
+    stepTo(&m, 1700);
     const act = m.applyChoiceSetting(.cursor_style, 1);
     switch (act) {
         .write_config => |cw| {
@@ -4294,7 +4304,7 @@ test "choiceGroupLayout spaces proportional labels cleanly and animates glides" 
     }
     try std.testing.expectEqual(@as(?SettingId, .cursor_style), m.choice_anim_id);
     try std.testing.expect(!m.settled());
-    _ = m.step(2100);
+    stepTo(&m, 2100);
     try std.testing.expect(m.settled());
 }
 
