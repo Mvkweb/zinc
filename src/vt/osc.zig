@@ -15,6 +15,10 @@ pub const OscOp = enum {
     color_bg, // 11
     color_cursor, // 12
     clipboard, // 52
+    palette_reset, // 104
+    reset_fg, // 110
+    reset_bg, // 111
+    reset_cursor, // 112
     semantic_prompt, // 133
 };
 
@@ -29,14 +33,22 @@ pub fn classify(code: u32) OscOp {
         11 => .color_bg,
         12 => .color_cursor,
         52 => .clipboard,
+        104 => .palette_reset,
+        110 => .reset_fg,
+        111 => .reset_bg,
+        112 => .reset_cursor,
         133 => .semantic_prompt,
         else => .unknown,
     };
 }
 
-/// Split "code;payload" at first ';'. Returns null if malformed.
+/// Split "code;payload" at first ';'. A bare code ("104") yields an
+/// empty payload (the reset OSCs take no arguments). Null if malformed.
 pub fn splitPayload(buf: []const u8) ?struct { code: u32, payload: []const u8 } {
-    const semi = std.mem.indexOfScalar(u8, buf, ';') orelse return null;
+    const semi = std.mem.indexOfScalar(u8, buf, ';') orelse {
+        const code = std.fmt.parseInt(u32, buf, 10) catch return null;
+        return .{ .code = code, .payload = "" };
+    };
     const code = std.fmt.parseInt(u32, buf[0..semi], 10) catch return null;
     return .{ .code = code, .payload = buf[semi + 1 ..] };
 }
@@ -88,6 +100,11 @@ test "osc split + classify" {
     try std.testing.expectEqual(OscOp.palette, classify(4));
     try std.testing.expectEqual(OscOp.semantic_prompt, classify(133));
     try std.testing.expect(splitPayload("nope") == null);
+    const bare = splitPayload("104") orelse return error.Fail;
+    try std.testing.expectEqual(@as(u32, 104), bare.code);
+    try std.testing.expectEqual(@as(usize, 0), bare.payload.len);
+    try std.testing.expectEqual(OscOp.palette_reset, classify(104));
+    try std.testing.expectEqual(OscOp.reset_bg, classify(111));
 }
 
 test "osc parse color spec" {

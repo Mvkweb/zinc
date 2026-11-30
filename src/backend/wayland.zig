@@ -595,11 +595,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Manual unwind until self exists (then errdefer self.deinit()).
             var ctx = try context_mod.Context(cfg).init(gpa);
             ctx.onCwdChange(cwdChanged, null);
-            if (runtime_cfg.bg) |color| ctx.bg = color;
-            if (runtime_cfg.fg) |color| ctx.fg = color;
-            if (runtime_cfg.cursor_color) |color| ctx.cursor_color = color;
-            for (0..16) |i| {
-                if (runtime_cfg.ansi[i]) |color| ctx.palette[i] = color;
+            if (runtime_cfg.bg) |color| ctx.setBaseBg(color);
+            if (runtime_cfg.fg) |color| ctx.setBaseFg(color);
+            if (runtime_cfg.cursor_color) |color| ctx.setBaseCursor(color);
+            for (runtime_cfg.palette, 0..) |entry, i| {
+                if (entry) |color| ctx.setBasePalette(@intCast(i), color);
             }
 
             var ft_face = ft_mod.Face.init(gpa, io, px, font_path, cfg.nerd_font_path, cfg.cjk_font_path) catch {
@@ -2093,13 +2093,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 },
                 .write_config => |cw| {
                     if (std.mem.eql(u8, cw.key, "background")) {
-                        self.ctx.bg = self.menu.snap.bg;
+                        self.ctx.setBaseBg(self.menu.snap.bg);
                         self.ctx.grid.markAllDirty();
                     } else if (std.mem.eql(u8, cw.key, "foreground")) {
-                        self.ctx.fg = self.menu.snap.fg;
+                        self.ctx.setBaseFg(self.menu.snap.fg);
                         self.ctx.grid.markAllDirty();
                     } else if (std.mem.eql(u8, cw.key, "cursor-color")) {
-                        self.ctx.cursor_color = self.menu.snap.cursor_color;
+                        self.ctx.setBaseCursor(self.menu.snap.cursor_color);
                         self.ctx.grid.markAllDirty();
                     }
                     config_writer.applyEdits(self.gpa, &.{.{ .key = cw.key, .value = cw.value() }}) catch {};
@@ -2109,10 +2109,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 },
                 .restore_defaults => {
                     config_writer.restoreDefaults() catch {};
-                    self.ctx.bg = cfg.bg;
-                    self.ctx.fg = cfg.fg;
-                    self.ctx.cursor_color = cfg.cursor_color;
-                    self.ctx.grid.markAllDirty();
+                    self.ctx.setTheme(.default);
                     if (self.config_fd < 0) self.reloadConfig();
                     self.needs_render = true;
                     self.refreshCursor();
@@ -3362,22 +3359,35 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn applyReloadColors(
-            ctx: anytype,
+            ctx: *context_mod.Context(cfg),
             old: *const config_loader.RuntimeConfig,
             next: *const config_loader.RuntimeConfig,
         ) void {
-            // Preserve live OSC 10/11/12 overrides (e.g. dynamic wallpaper themes)
-            // unless that color key actually changed in the config file.
-            if (old.bg != next.bg) ctx.bg = next.bg orelse cfg.bg;
-            if (old.fg != next.fg) ctx.fg = next.fg orelse cfg.fg;
-            if (old.cursor_color != next.cursor_color) ctx.cursor_color = next.cursor_color orelse cfg.cursor_color;
-            // Same rule for the 16 ANSI colors: leave OSC 4 overrides alone
-            // until the matching config key changes (or is removed).
-            for (0..16) |i| {
-                if (old.ansi[i] != next.ansi[i]) {
-                    ctx.palette[i] = next.ansi[i] orelse cfg.ansi[i];
+            // Only keys whose config value changed are applied, so live
+            // OSC 4/10/11/12 overrides (e.g. dynamic wallpaper themes)
+            // survive unrelated edits. A removed key falls back to the
+            // built-in default.
+            const def = context_mod.Context(cfg).Theme.default;
+            var changed = false;
+            if (old.bg != next.bg) {
+                ctx.setBaseBg(next.bg orelse def.bg);
+                changed = true;
+            }
+            if (old.fg != next.fg) {
+                ctx.setBaseFg(next.fg orelse def.fg);
+                changed = true;
+            }
+            if (old.cursor_color != next.cursor_color) {
+                ctx.setBaseCursor(next.cursor_color orelse def.cursor);
+                changed = true;
+            }
+            for (old.palette, next.palette, 0..) |o, n, i| {
+                if (o != n) {
+                    ctx.setBasePalette(@intCast(i), n orelse def.palette[i]);
+                    changed = true;
                 }
             }
+            if (changed) ctx.grid.markAllDirty();
         }
 
         /// Re-read the config file and apply settings that need no shell,
@@ -6872,30 +6882,39 @@ test "dnd uri-list formatting" {
 
 test "reloadConfig preserves live OSC colors unless config color changed" {
     const A = App(config_mod.full);
-    var fake_ctx = struct {
-        bg: u32,
-        fg: u32,
-        cursor_color: u32,
-        palette: [16]u32 = @splat(0x123456),
-    }{
-        .bg = 0x201012,
-        .fg = 0xEDE0E0,
-        .cursor_color = 0xFF8899,
-    };
+    const C = context_mod.Context(config_mod.full);
+    var ctx = try C.init(std.testing.allocator);
+    defer ctx.deinit();
+    // App-set colors (OSC 4/10/11/12).
+    ctx.parse("\x1b]10;#ede0e0\x07\x1b]11;#201012\x07\x1b]12;#ff8899\x07");
+    ctx.parse("\x1b]4;2;#123456;3;#123456;100;#123456\x07");
+
     const old = config_loader.RuntimeConfig{ .bg = 0x0B0F11, .fg = 0xDCDCCC, .cursor_color = 0xDCDCCC, .font_subpixel = true };
     const unchanged = config_loader.RuntimeConfig{ .bg = 0x0B0F11, .fg = 0xDCDCCC, .cursor_color = 0xDCDCCC, .font_subpixel = false };
-    A.applyReloadColors(&fake_ctx, &old, &unchanged);
-    try std.testing.expectEqual(@as(u32, 0x201012), fake_ctx.bg);
-    try std.testing.expectEqual(@as(u32, 0xEDE0E0), fake_ctx.fg);
-    try std.testing.expectEqual(@as(u32, 0xFF8899), fake_ctx.cursor_color);
-    try std.testing.expectEqual(@as(u32, 0x123456), fake_ctx.palette[3]);
+    A.applyReloadColors(&ctx, &old, &unchanged);
+    try std.testing.expectEqual(@as(u32, 0x201012), ctx.bg);
+    try std.testing.expectEqual(@as(u32, 0xEDE0E0), ctx.fg);
+    try std.testing.expectEqual(@as(u32, 0xFF8899), ctx.cursor_color);
+    try std.testing.expectEqual(@as(u32, 0x123456), ctx.palette[3]);
 
-    var palette: [16]?u32 = @splat(null);
-    palette[3] = 0xF9E2AF;
-    const edited = config_loader.RuntimeConfig{ .bg = 0x1A1B26, .fg = 0xDCDCCC, .cursor_color = 0xDCDCCC, .font_subpixel = false, .ansi = palette };
-    A.applyReloadColors(&fake_ctx, &unchanged, &edited);
-    try std.testing.expectEqual(@as(u32, 0x1A1B26), fake_ctx.bg);
-    try std.testing.expectEqual(@as(u32, 0xEDE0E0), fake_ctx.fg);
-    try std.testing.expectEqual(@as(u32, 0xF9E2AF), fake_ctx.palette[3]);
-    try std.testing.expectEqual(@as(u32, 0x123456), fake_ctx.palette[2]);
+    var edited = unchanged;
+    edited.bg = 0x1A1B26;
+    edited.palette[3] = 0xF9E2AF;
+    edited.palette[100] = 0x0A0B0C;
+    A.applyReloadColors(&ctx, &unchanged, &edited);
+    try std.testing.expectEqual(@as(u32, 0x1A1B26), ctx.bg);
+    try std.testing.expectEqual(@as(u32, 0xEDE0E0), ctx.fg);
+    try std.testing.expectEqual(@as(u32, 0xF9E2AF), ctx.palette[3]);
+    try std.testing.expectEqual(@as(u32, 0x0A0B0C), ctx.palette[100]);
+    try std.testing.expectEqual(@as(u32, 0x123456), ctx.palette[2]);
+    // Config edits also become what OSC 104 / 111 reset to.
+    ctx.parse("\x1b]104\x07\x1b]111\x07");
+    try std.testing.expectEqual(@as(u32, 0xF9E2AF), ctx.palette[3]);
+    try std.testing.expectEqual(C.Theme.default.palette[2], ctx.palette[2]);
+    try std.testing.expectEqual(@as(u32, 0x1A1B26), ctx.bg);
+
+    // Removing a key falls back to the built-in default.
+    A.applyReloadColors(&ctx, &edited, &unchanged);
+    try std.testing.expectEqual(C.Theme.default.palette[3], ctx.palette[3]);
+    try std.testing.expectEqual(C.Theme.default.palette[100], ctx.palette[100]);
 }

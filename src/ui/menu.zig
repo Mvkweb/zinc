@@ -3456,7 +3456,7 @@ pub const Menu = struct {
         try appendTextGpu(gpa, instances, glyphs, card_vis, "Zinc 0.2.1", ban.x + 18, ban.y + 72 + y_off_i, th.hero_word, .bold, atlas_size, ga);
         try appendTextGpu(gpa, instances, glyphs, card_vis, "Wayland terminal · Linux", ban.x + 18, ban.y + 96 + y_off_i, th.tab_fg, .regular, atlas_size, ga);
 
-        const cfg_lbl = "config v9";
+        const cfg_lbl = "config v10";
         const cfg_lw = textWidthPx(cfg_lbl, glyphs.cell_w);
         const cfg_bw = cfg_lw + 18;
         const ver_badge = Box{ .x = ban.x + ban.w - cfg_bw - 18, .y = ban.y + 84 + y_off_i, .w = cfg_bw, .h = 24 };

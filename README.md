@@ -88,26 +88,29 @@ selection-foreground = #0b0f11
 cursor-color = #dcdccc
 link-color = #8cd0d3
 
-# ANSI palette (hex format: #RRGGBB). 0-7 are regular, 8-15 bright.
-# color0..color15 are accepted as aliases for regular0..bright7.
-# OSC 4 changes from applications take precedence until the matching
-# key changes here.
-regular0 = #45475a
-regular1 = #f38ba8
-regular2 = #a6e3a1
-regular3 = #f9e2af
-regular4 = #89b4fa
-regular5 = #f5c2e7
-regular6 = #94e2d5
-regular7 = #bac2de
-bright0 = #585b70
-bright1 = #f38ba8
-bright2 = #a6e3a1
-bright3 = #f9e2af
-bright4 = #89b4fa
-bright5 = #f5c2e7
-bright6 = #94e2d5
-bright7 = #a6adc8
+# Color palette (hex format: #RRGGBB). Unset entries keep the
+# built-in palette shown below. Theme-file spellings all work:
+#   regular0-7 / bright0-7   (foot: colors 0-7 and 8-15)
+#   color0-255               (kitty, incl. the 256-color range)
+#   palette = N=#rrggbb      (Ghostty, N = 0-255)
+# Apps may still recolor at runtime (OSC 4); they reset to these
+# values (OSC 104), and editing a key here always takes effect.
+# regular0 = #222222
+# regular1 = #cc9393
+# regular2 = #7f9f7f
+# regular3 = #d0bf8f
+# regular4 = #6ca0a3
+# regular5 = #dc8cc3
+# regular6 = #93e0e3
+# regular7 = #dcdccc
+# bright0 = #666666
+# bright1 = #dca3a3
+# bright2 = #bfebbf
+# bright3 = #f0dfaf
+# bright4 = #8cd0d3
+# bright5 = #fcace3
+# bright6 = #b3ffff
+# bright7 = #ffffff
 
 # Background opacity from 0.0 (transparent) to 1.0 (opaque).
 background-opacity = 0.78
