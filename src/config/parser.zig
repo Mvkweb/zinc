@@ -6,6 +6,7 @@ const config_mod = @import("../config.zig");
 const input_kb = @import("../input/keyboard.zig");
 pub const CursorStyle = config_mod.CursorStyle;
 pub const DecorationMode = config_mod.DecorationMode;
+pub const TabBarMode = config_mod.TabBarMode;
 
 pub const RuntimeConfig = struct {
     font_size: ?f32 = null,
@@ -51,6 +52,10 @@ pub const RuntimeConfig = struct {
     dir_cd_mod: ?input_kb.Mods = null,
     dir_open_mod: ?input_kb.Mods = null,
     dir_cd_ls: ?bool = null,
+    tab_bar: ?TabBarMode = null,
+    tab_inherit_cwd: ?bool = null,
+    tab_close_confirm: ?bool = null,
+    tab_alt_digits: ?bool = null,
 
     pub fn deinit(self: *RuntimeConfig, gpa: std.mem.Allocator) void {
         if (self.shell) |s| {
@@ -336,6 +341,21 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             if (parseBool(val)) |b| cfg.login_shell = b;
         } else if (std.ascii.eqlIgnoreCase(key, "session-inherit-cwd") or std.ascii.eqlIgnoreCase(key, "session_inherit_cwd")) {
             if (parseBool(val)) |b| cfg.session_inherit_cwd = b;
+        } else if (std.ascii.eqlIgnoreCase(key, "tab-bar") or std.ascii.eqlIgnoreCase(key, "tab_bar")) {
+            const v = trimQuotes(val);
+            if (std.ascii.eqlIgnoreCase(v, "auto")) {
+                cfg.tab_bar = .auto;
+            } else if (std.ascii.eqlIgnoreCase(v, "always") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes") or std.mem.eql(u8, v, "1")) {
+                cfg.tab_bar = .always;
+            } else if (std.ascii.eqlIgnoreCase(v, "never") or std.ascii.eqlIgnoreCase(v, "hidden") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no") or std.mem.eql(u8, v, "0")) {
+                cfg.tab_bar = .never;
+            }
+        } else if (std.ascii.eqlIgnoreCase(key, "tab-inherit-cwd") or std.ascii.eqlIgnoreCase(key, "tab_inherit_cwd")) {
+            if (parseBool(val)) |b| cfg.tab_inherit_cwd = b;
+        } else if (std.ascii.eqlIgnoreCase(key, "tab-close-confirm") or std.ascii.eqlIgnoreCase(key, "tab_close_confirm")) {
+            if (parseBool(val)) |b| cfg.tab_close_confirm = b;
+        } else if (std.ascii.eqlIgnoreCase(key, "tab-alt-digits") or std.ascii.eqlIgnoreCase(key, "tab_alt_digits")) {
+            if (parseBool(val)) |b| cfg.tab_alt_digits = b;
         } else if (std.ascii.eqlIgnoreCase(key, "window-width") or std.ascii.eqlIgnoreCase(key, "window_width")) {
             const w_s = trimQuotes(val);
             if (std.ascii.eqlIgnoreCase(w_s, "auto")) {
@@ -619,6 +639,24 @@ test "parse window-width, window-height, and window-size" {
     parse("window-width = 5\nwindow-height = 1000\n", &cfg, std.testing.allocator);
     try std.testing.expectEqual(@as(?u16, 140), cfg.window_width);
     try std.testing.expectEqual(@as(?u16, 40), cfg.window_height);
+}
+
+test "parse tab keys" {
+    var cfg = RuntimeConfig{};
+    defer cfg.deinit(std.testing.allocator);
+    parser_parse("tab-bar = always\ntab-inherit-cwd = false\ntab-close-confirm = no\ntab-alt-digits = 0\n", &cfg);
+    try std.testing.expectEqual(@as(?TabBarMode, .always), cfg.tab_bar);
+    try std.testing.expectEqual(@as(?bool, false), cfg.tab_inherit_cwd);
+    try std.testing.expectEqual(@as(?bool, false), cfg.tab_close_confirm);
+    try std.testing.expectEqual(@as(?bool, false), cfg.tab_alt_digits);
+    parser_parse("tab-bar = hidden\n", &cfg);
+    try std.testing.expectEqual(@as(?TabBarMode, .never), cfg.tab_bar);
+    parser_parse("tab-bar = banana\n", &cfg);
+    try std.testing.expectEqual(@as(?TabBarMode, .never), cfg.tab_bar);
+}
+
+fn parser_parse(content: []const u8, cfg: *RuntimeConfig) void {
+    parse(content, cfg, std.testing.allocator);
 }
 
 test "parse session-inherit-cwd" {

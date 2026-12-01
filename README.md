@@ -16,6 +16,7 @@ Keep in mind this is still experimental and you will surely find issues. If you 
 - **Smart click**: `Ctrl+click` files to open in your editor, `Ctrl+click` folders to `cd`.
 - **Smart selection**: double-click words/URLs, triple-click lines, and `Alt+drag` for a rectangular column of text.
 - **Follows your cwd**: optionally start new windows in the last active zinc window's directory with `session-inherit-cwd = true`; `zinc --cwd /path` overrides it.
+- **Terminal tabs**: `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close, `Ctrl+Tab` cycle, `Alt+1..9` jump. New tabs inherit the active tab's cwd; the tab bar auto-hides with a single tab.
 - **Settings GUI**: press `Esc` on an empty prompt (or `Ctrl+,` anywhere) to change settings live.
 - **Lightweight**: ~14-16MB idle (~23MB maximized).
 
@@ -170,6 +171,16 @@ dir-cd-ls = true
 # Inherit working directory from the last focused Zinc window for new windows.
 # When false (default), new windows start in your launcher's directory (~).
 session-inherit-cwd = false
+
+# Tabs (Ctrl+Shift+T new, Ctrl+Shift+W close, Ctrl+Tab cycle, Alt+1..9 jump)
+# Tab bar visibility: auto (show with 2+ tabs), always, never.
+tab-bar = auto
+# New tabs inherit the active tab's working directory (Ghostty-style).
+tab-inherit-cwd = true
+# Confirm before closing a tab or window with a running command.
+tab-close-confirm = true
+# Alt+1..9 jumps to tabs (9 = last). Off keeps Alt+digit for the shell.
+tab-alt-digits = true
 ```
 
 </details>

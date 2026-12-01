@@ -179,6 +179,9 @@ const wl_egl_mod = @import("wl_egl.zig");
 const wl_dmabuf_mod = @import("wl_dmabuf.zig");
 const gl_mod = @import("../render/gl.zig");
 const menu_mod = @import("../ui/menu.zig");
+const surface_mod = @import("../surface.zig");
+const tabs_mod = @import("../tabs.zig");
+const tabbar_mod = @import("../ui/tabbar.zig");
 
 // xkbcommon, manual externs (no headers needed).
 const XkbContext = opaque {};
@@ -248,16 +251,25 @@ pub const AppError = error{
 };
 
 pub fn App(comptime cfg: config_mod.Config) type {
-    const FindVis = struct {
-        m: search_mod.Match,
-        idx: usize,
-    };
+    const FindVis = surface_mod.FindVis;
+    const Surface = surface_mod.Surface(cfg);
     const CsdHover = enum { none, close, maximize, minimize };
     const CsdIcon = enum { close, maximize, restore, minimize };
+    const CloseConfirm = union(enum) { tab: usize, window };
     return struct {
         gpa: std.mem.Allocator,
         io: std.Io,
-        ctx: context_mod.Context(cfg),
+        /// Active tab's context. The contexts themselves live in `tabs`
+        /// surfaces (stable heap addresses); this pointer re-targets on
+        /// every tab switch so existing `self.ctx.*` sites stay unchanged.
+        ctx: *context_mod.Context(cfg),
+        tabs: tabs_mod.Tabs(Surface) = .{},
+        /// Tab bar hover state (damage-signature inputs).
+        tab_hover: ?usize = null,
+        tab_close_hover: ?usize = null,
+        tab_plus_hover: bool = false,
+        /// Pending close confirmation (running command guard).
+        close_confirm: ?CloseConfirm = null,
 
         ft_face: ft_mod.Face,
         atlas: atlas_mod.Atlas,
@@ -502,12 +514,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
         last_activity_ms: i64 = 0,
         idle_trimmed: bool = false,
 
-        pty_pid: i32 = 0,
-        pty_fd: i32 = -1,
-        pty_out_q: std.ArrayList(u8) = .empty,
-        pty_out_off: usize = 0,
+        /// Active-tab indium hover (parked per tab via UiState). PTY fds,
+        /// pids and output queues live on the surfaces themselves.
         indium_hover_id: ?u16 = null,
-        last_indium_clear_seq: u64 = 0,
         indium_gpu_off: bool = false,
         indium_egl_inproc: bool = false,
         atlas_dirty: bool = true,
@@ -573,6 +582,100 @@ pub fn App(comptime cfg: config_mod.Config) type {
             };
         }
 
+        // -- tabs / chrome geometry ------------------------------------------
+
+        fn activeSurface(self: *Self) *Surface {
+            return self.tabs.activeItem().?;
+        }
+
+        fn tabBarMode(self: *const Self) config_mod.TabBarMode {
+            return self.runtime_cfg.tab_bar orelse .auto;
+        }
+
+        /// The tab strip is drawn (merged into the CSD header row, or as a
+        /// standalone row). Hidden in fullscreen and when only one tab
+        /// exists under `auto` — Adwaita/Ghostty behavior.
+        fn tabBarVisible(self: *const Self) bool {
+            if (!cfg.tabs or self.is_fullscreen) return false;
+            return switch (self.tabBarMode()) {
+                .always => true,
+                .never => false,
+                .auto => self.tabs.count() >= 2,
+            };
+        }
+
+        /// Extra row height the tab strip adds below the CSD header. Zero
+        /// when merged into the header (csd_mode) or hidden.
+        fn tabStripHeight(self: *const Self) u32 {
+            if (!self.tabBarVisible() or self.csd_mode) return 0;
+            return @intCast(@max(30, self.cell_h + 8));
+        }
+
+        /// Total top chrome: CSD header + standalone tab strip. All
+        /// terminal-area geometry derives from this.
+        fn chromeHeight(self: *const Self) u32 {
+            return self.headerHeight() + self.tabStripHeight();
+        }
+
+        fn tabLayout(self: *const Self) ?tabbar_mod.Layout {
+            if (!self.tabBarVisible()) return null;
+            const n = self.tabs.count();
+            const m = tabbar_mod.MARGIN;
+            if (self.csd_mode) {
+                const hh = self.headerHeight();
+                if (hh == 0) return null;
+                return tabbar_mod.layout(m, 0, self.width - 108 - 2 * m, @intCast(hh), n);
+            }
+            const sh = self.tabStripHeight();
+            if (sh == 0) return null;
+            return tabbar_mod.layout(m, 0, self.width - 2 * m, @intCast(sh), n);
+        }
+
+        /// Cell grid dimensions for a tab given its own alt-screen padding.
+        fn gridDimsFor(self: *const Self, ctx: *const context_mod.Context(cfg)) struct { cols: u16, rows: u16 } {
+            const pad_x: i32 = @intCast(if (ctx.alt_active) self.alt_pad_x else self.pad_x);
+            const pad_y: i32 = @intCast(if (ctx.alt_active) self.alt_pad_y else self.pad_y);
+            const hh: i32 = @intCast(self.chromeHeight());
+            const cols: u16 = @intCast(@max(15, @divFloor(self.width - 2 * pad_x, self.cell_w)));
+            const rows: u16 = @intCast(@max(3, @divFloor(self.height - 2 * pad_y - hh, self.cell_h)));
+            return .{ .cols = cols, .rows = rows };
+        }
+
+        /// Resize every tab to the shared window (each with its own alt
+        /// padding). Background TUIs stay correctly sized (Ghostty parity).
+        fn resizeAllTabs(self: *Self) void {
+            for (self.tabs.items.items) |s| {
+                const d = self.gridDimsFor(&s.ctx);
+                if (d.cols == s.ctx.grid.cols and d.rows == s.ctx.grid.rows) continue;
+                s.ctx.resize(d.cols, d.rows);
+                if (s.pty_fd >= 0) {
+                    const px = self.ptyPixels(d.cols, d.rows);
+                    pty_mod.resizePty(s.pty_fd, d.cols, d.rows, px.w, px.h);
+                }
+                s.ctx.grid.markAllDirty();
+            }
+        }
+
+        /// Swap the window-shared interaction state between the App's live
+        /// fields and a surface's parking slot (see surface.zig).
+        fn swapUi(self: *Self, s: *Surface) void {
+            inline for (surface_mod.ui_fields) |name| {
+                std.mem.swap(@TypeOf(@field(self, name)), &@field(self, name), &@field(s.ui, name));
+            }
+        }
+
+        /// Drop the active tab's live interaction state (used when the
+        /// active tab is closed — its state dies with it, not parked).
+        fn discardActiveUi(self: *Self) void {
+            if (self.hover_uri) |u| self.gpa.free(u);
+            self.hover_uri = null;
+            self.find_matches.deinit(self.gpa);
+            const d = surface_mod.UiState{};
+            inline for (surface_mod.ui_fields) |name| {
+                @field(self, name) = @field(d, name);
+            }
+        }
+
         // -- lifecycle ------------------------------------------------------
 
         pub fn open(gpa: std.mem.Allocator, io: std.Io, cli_cwd: ?[]const u8) (AppError || std.mem.Allocator.Error)!*Self {
@@ -593,22 +696,23 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
             // Font first: cell metrics size the default window.
             // Manual unwind until self exists (then errdefer self.deinit()).
-            var ctx = try context_mod.Context(cfg).init(gpa);
-            ctx.onCwdChange(cwdChanged, null);
-            if (runtime_cfg.bg) |color| ctx.setBaseBg(color);
-            if (runtime_cfg.fg) |color| ctx.setBaseFg(color);
-            if (runtime_cfg.cursor_color) |color| ctx.setBaseCursor(color);
+            // The first tab's surface owns the context for the app's life.
+            const first_surf = try Surface.init(gpa);
+            first_surf.ctx.onCwdChange(cwdChanged, null);
+            if (runtime_cfg.bg) |color| first_surf.ctx.setBaseBg(color);
+            if (runtime_cfg.fg) |color| first_surf.ctx.setBaseFg(color);
+            if (runtime_cfg.cursor_color) |color| first_surf.ctx.setBaseCursor(color);
             for (runtime_cfg.palette, 0..) |entry, i| {
-                if (entry) |color| ctx.setBasePalette(@intCast(i), color);
+                if (entry) |color| first_surf.ctx.setBasePalette(@intCast(i), color);
             }
 
             var ft_face = ft_mod.Face.init(gpa, io, px, font_path, cfg.nerd_font_path, cfg.cjk_font_path) catch {
-                ctx.deinit();
+                first_surf.deinit(gpa);
                 return error.FontFailed;
             };
             const atlas = atlas_mod.Atlas.init(gpa, cfg.font_atlas_size) catch {
                 ft_face.deinit();
-                ctx.deinit();
+                first_surf.deinit(gpa);
                 return error.FontFailed;
             };
             // Color emoji twin: allocated only when enabled; empty means
@@ -627,7 +731,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.* = Self{
                 .gpa = gpa,
                 .io = io,
-                .ctx = ctx,
+                .ctx = &first_surf.ctx,
                 .ft_face = ft_face,
                 .atlas = atlas,
                 .color_atlas = color_atlas,
@@ -676,6 +780,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.deinit();
                 gpa.destroy(self);
             }
+            _ = self.tabs.add(gpa, first_surf) catch {
+                first_surf.deinit(gpa);
+                return error.OutOfMemory;
+            };
 
             self.display = c.wl_display_connect(null);
             if (self.display == null) return error.NoDisplay;
@@ -842,7 +950,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_TITLE, @as([*:0]const u8, "zinc"));
             c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_APP_ID, @as([*:0]const u8, "io.github.mvkweb.zinc"));
             const min_w = @as(i32, 15) * self.cell_w + 2 * @as(i32, @intCast(self.currentPadX()));
-            const hh: i32 = @intCast(self.headerHeight());
+            const hh: i32 = @intCast(self.chromeHeight());
             const min_h = @as(i32, 3) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
             c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_MIN_SIZE, min_w, min_h);
             c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_COMMIT);
@@ -1049,8 +1157,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 login_sh,
                 self.startup_cwd,
             ) catch return error.PtyFailed;
-            self.pty_pid = child.pid;
-            self.pty_fd = child.fd;
+            first_surf.pty_pid = child.pid;
+            first_surf.pty_fd = child.fd;
             publishCwd(self.startup_cwd orelse self.curCwd());
             // Shell query replies (DA/DSR/...) go straight back to the PTY.
             self.ctx.onWrite(ptyWrite, @ptrFromInt(@as(usize, @intCast(child.fd))));
@@ -1066,8 +1174,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.pty_fd >= 0) _ = linux.close(self.pty_fd);
-            self.pty_fd = -1;
+            // Tear down every tab (closes PTYs, SIGHUPs + reaps shells,
+            // frees contexts and parked interaction state). self.ctx points
+            // into one of these, so nothing below may touch it afterwards.
+            for (self.tabs.items.items) |s| s.deinit(self.gpa);
+            self.tabs.deinit(self.gpa);
             if (self.repeat_fd >= 0) _ = linux.close(self.repeat_fd);
             self.repeat_fd = -1;
             if (self.config_fd >= 0) _ = linux.close(self.config_fd);
@@ -1181,8 +1292,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ft_face.deinit();
             self.runtime_cfg.deinit(self.gpa);
             if (self.display) |d| _ = c.wl_display_disconnect(d);
-            self.pty_out_q.deinit(self.gpa);
-            self.ctx.deinit();
         }
 
         /// Full teardown for heap-owned Apps (see open()).
@@ -1325,7 +1434,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn cellOffsets(self: *Self) struct { x: i32, y: i32 } {
             const pad_x: i32 = @intCast(self.currentPadX());
             const pad_y: i32 = @intCast(self.currentPadY());
-            const hh: i32 = @intCast(self.headerHeight());
+            const hh: i32 = @intCast(self.chromeHeight());
             const cw: i32 = self.cell_w;
             const ch: i32 = self.cell_h;
             const cols: i32 = @as(i32, self.ctx.grid.cols);
@@ -1843,9 +1952,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             if (self.ctx.indium.layers.items.len == 0 and self.ctx.indium.vacated.items.len == 0) {
                 self.ctx.indium.dirty = false;
-                if (self.pty_out_q.capacity > 4096 and self.pty_out_off >= self.pty_out_q.items.len) {
-                    self.pty_out_q.clearAndFree(self.gpa);
-                    self.pty_out_off = 0;
+                const as = self.activeSurface();
+                if (as.pty_out_q.capacity > 4096 and as.pty_out_off >= as.pty_out_q.items.len) {
+                    as.pty_out_q.clearAndFree(self.gpa);
+                    as.pty_out_off = 0;
                 }
                 return;
             }
@@ -2142,19 +2252,23 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
         }
 
-        fn syncIndiumClearState(self: *Self) void {
+        /// Per-tab indium clear tracking. A background tab's overlay reset
+        /// drops only its own queue; the active tab additionally clears the
+        /// shared hover and stands down the GPU worker.
+        fn syncIndiumClearStateFor(self: *Self, s: *Surface) void {
             if (!cfg.indium) return;
-            const seq = self.ctx.indium.cleared_seq;
-            if (seq != self.last_indium_clear_seq) {
-                self.last_indium_clear_seq = seq;
+            const seq = s.ctx.indium.cleared_seq;
+            if (seq == s.last_indium_clear_seq) return;
+            s.last_indium_clear_seq = seq;
+            if (s.pty_out_q.items.len > 0 or s.pty_out_q.capacity > 4096) {
+                s.pty_out_q.clearAndFree(self.gpa);
+            }
+            s.pty_out_off = 0;
+            if (s == self.activeSurface()) {
                 if (self.indium_hover_id != null) {
                     self.indium_hover_id = null;
                     self.refreshCursor();
                 }
-                if (self.pty_out_q.items.len > 0 or self.pty_out_q.capacity > 4096) {
-                    self.pty_out_q.clearAndFree(self.gpa);
-                }
-                self.pty_out_off = 0;
                 if (!self.indiumOrMenuActive() and self.dmabuf_sub.active) {
                     self.dmabuf_sub.deactivate(self.display, self.surface);
                     self.ctx.grid.markAllDirty();
@@ -2162,13 +2276,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
         }
 
-        fn queuePtyOut(self: *Self, data: []const u8) void {
-            if (self.pty_fd < 0 or data.len == 0) return;
+        fn queueSurfaceOut(self: *Self, s: *Surface, data: []const u8) void {
+            if (s.pty_fd < 0 or data.len == 0) return;
             var slice = data;
-            if (self.pty_out_off >= self.pty_out_q.items.len) {
-                self.pty_out_q.clearRetainingCapacity();
-                self.pty_out_off = 0;
-                const rc = linux.write(self.pty_fd, slice.ptr, slice.len);
+            if (s.pty_out_off >= s.pty_out_q.items.len) {
+                s.pty_out_q.clearRetainingCapacity();
+                s.pty_out_off = 0;
+                const rc = linux.write(s.pty_fd, slice.ptr, slice.len);
                 const err = linux.errno(rc);
                 if (err == .SUCCESS) {
                     if (rc >= slice.len) return;
@@ -2177,34 +2291,315 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     return;
                 }
             }
-            const remaining = self.pty_out_q.items.len - self.pty_out_off;
+            const remaining = s.pty_out_q.items.len - s.pty_out_off;
             if (remaining + slice.len > 64 * 1024) return;
-            self.pty_out_q.appendSlice(self.gpa, slice) catch {};
+            s.pty_out_q.appendSlice(self.gpa, slice) catch {};
         }
 
-        fn flushPtyOut(self: *Self) void {
-            if (self.pty_fd < 0) return;
-            while (self.pty_out_off < self.pty_out_q.items.len) {
-                const rem = self.pty_out_q.items[self.pty_out_off..];
-                const rc = linux.write(self.pty_fd, rem.ptr, rem.len);
+        fn queuePtyOut(self: *Self, data: []const u8) void {
+            self.queueSurfaceOut(self.activeSurface(), data);
+        }
+
+        fn flushSurfaceOut(s: *Surface) void {
+            if (s.pty_fd < 0) return;
+            while (s.pty_out_off < s.pty_out_q.items.len) {
+                const rem = s.pty_out_q.items[s.pty_out_off..];
+                const rc = linux.write(s.pty_fd, rem.ptr, rem.len);
                 const err = linux.errno(rc);
                 if (err == .SUCCESS) {
                     if (rc == 0) break;
-                    self.pty_out_off += rc;
+                    s.pty_out_off += rc;
                 } else if (err == .INTR) {
                     continue;
                 } else if (err == .AGAIN) {
                     break;
                 } else {
-                    self.pty_out_q.clearRetainingCapacity();
-                    self.pty_out_off = 0;
+                    s.pty_out_q.clearRetainingCapacity();
+                    s.pty_out_off = 0;
                     return;
                 }
             }
-            if (self.pty_out_off >= self.pty_out_q.items.len) {
-                self.pty_out_q.clearRetainingCapacity();
-                self.pty_out_off = 0;
+            if (s.pty_out_off >= s.pty_out_q.items.len) {
+                s.pty_out_q.clearRetainingCapacity();
+                s.pty_out_off = 0;
             }
+        }
+
+        fn flushPtyOut(self: *Self) void {
+            flushSurfaceOut(self.activeSurface());
+        }
+
+        // -- tab lifecycle ----------------------------------------------------
+
+        /// Push the active tab's OSC title to the xdg toplevel.
+        fn updateWindowTitle(self: *Self) void {
+            if (self.toplevel == null) return;
+            var zbuf: [257:0]u8 = undefined;
+            const tlen = @min(self.ctx.title_len, 256);
+            @memcpy(zbuf[0..tlen], self.ctx.title[0..tlen]);
+            zbuf[tlen] = 0;
+            c.wl_proxy_marshal(@ptrCast(self.toplevel), P.xdg_toplevel.SET_TITLE, zbuf[0..tlen :0].ptr);
+        }
+
+        /// Apply the runtime theme to a fresh context (mirrors open()).
+        fn themeCtx(self: *Self, ctx: *context_mod.Context(cfg)) void {
+            if (self.runtime_cfg.bg) |color| ctx.setBaseBg(color);
+            if (self.runtime_cfg.fg) |color| ctx.setBaseFg(color);
+            if (self.runtime_cfg.cursor_color) |color| ctx.setBaseCursor(color);
+            for (self.runtime_cfg.palette, 0..) |entry, i| {
+                if (entry) |color| ctx.setBasePalette(@intCast(i), color);
+            }
+            ctx.blink_enabled = self.cursor_blink;
+            ctx.cell_w_px = @intCast(@max(1, self.cell_w));
+            ctx.cell_h_px = @intCast(@max(1, self.cell_h));
+        }
+
+        /// Re-target the window to tab `new_idx`. `park_old` saves the
+        /// outgoing tab's interaction state (switch); false discards it
+        /// (the active tab was closed). Two swaps route the live fields
+        /// through the parking slots — see surface.zig.
+        fn enterTab(self: *Self, new_idx: usize, park_old: bool) void {
+            const win_focused = self.ctx.focused;
+            if (park_old) {
+                self.ctx.setFocus(false);
+                self.swapUi(self.activeSurface());
+            } else {
+                self.discardActiveUi();
+            }
+            self.tabs.active = new_idx;
+            self.swapUi(self.activeSurface());
+            self.ctx = &self.activeSurface().ctx;
+            self.ctx.setFocus(win_focused);
+            self.postActivate();
+        }
+
+        /// Settle window-shared state onto the newly active tab: drop stale
+        /// overlays, snap flow (no cross-tab glide), re-target IME/repeat,
+        /// re-fit the grid, refresh title/cwd/cursor and force a full frame.
+        fn postActivate(self: *Self) void {
+            const s = self.activeSurface();
+            s.activity = false;
+            self.clearHover();
+            if (cfg.find and self.find_active and (self.ctx.alt_active or self.ctx.mouse_mode != .off)) self.closeFind();
+            if (cfg.copy_mode and self.copy_active and self.ctx.alt_active) self.exitCopyMode();
+            self.flow = .{};
+            self.flow.snapView(@min(self.ctx.grid.view_offset, self.ctx.grid.sb_len));
+            self.last_overlay = 0;
+            self.last_cur_rect = null;
+            self.csd_sig = 0;
+            self.repeatDisarm();
+            if (cfg.ime) {
+                const had_focus = self.ime.focused;
+                self.imeDisable();
+                self.ime_rect_sent = .{ std.math.minInt(i32), 0, 0, 0 };
+                if (had_focus) {
+                    self.ime.focused = true;
+                    self.imeEnable();
+                }
+            }
+            // Re-fit every tab: the active one may have flipped alt-screen
+            // (different padding) or missed a resize, and adding/removing a
+            // tab can change the chrome height (auto tab bar) for all tabs.
+            self.resizeAllTabs();
+            self.ctx.grid.markAllDirty();
+            self.updateWindowTitle();
+            publishCwd(self.curCwd());
+            self.refreshCursor();
+            self.needs_render = true;
+        }
+
+        fn activateTab(self: *Self, idx: usize) void {
+            if (idx >= self.tabs.count() or idx == self.tabs.active) return;
+            self.enterTab(idx, true);
+        }
+
+        fn cycleTab(self: *Self, dir: i32) void {
+            if (self.tabs.cycleTarget(dir)) |t| self.enterTab(t, true);
+        }
+
+        fn gotoTab(self: *Self, one_based: usize) void {
+            if (self.tabs.gotoTarget(one_based)) |t| self.activateTab(t);
+        }
+
+        fn moveTab(self: *Self, dir: i32) void {
+            const n = self.tabs.count();
+            if (n < 2) return;
+            const from = self.tabs.active;
+            const to: usize = @intCast(std.math.clamp(@as(i64, @intCast(from)) + dir, 0, @as(i64, @intCast(n)) - 1));
+            if (to == from) return;
+            self.tabs.move(self.gpa, from, to);
+            self.csd_sig = 0;
+            self.needs_render = true;
+        }
+
+        /// Spawn a shell in a new tab, inheriting the active tab's cwd
+        /// (Ghostty parity) unless tab-inherit-cwd is off.
+        fn newTab(self: *Self) void {
+            if (!cfg.tabs) return;
+            const s = Surface.init(self.gpa) catch return;
+            self.themeCtx(&s.ctx);
+            s.ctx.onCwdChange(cwdChanged, null);
+            s.ctx.resize(self.ctx.grid.cols, self.ctx.grid.rows);
+
+            var cwd_buf: [4096:0]u8 = undefined;
+            var start_cwd: ?[]const u8 = self.startup_cwd;
+            if (self.runtime_cfg.tab_inherit_cwd orelse cfg.tab_inherit_cwd) {
+                const cur = self.curCwd();
+                if (cur.len > 0 and session_mod.validPath(cur) and session_mod.isDir(cur)) {
+                    const n = @min(cur.len, cwd_buf.len - 1);
+                    @memcpy(cwd_buf[0..n], cur[0..n]);
+                    cwd_buf[n] = 0;
+                    start_cwd = cwd_buf[0..n :0];
+                }
+            }
+
+            const term = self.gpa.dupeSentinel(u8, cfg.term_env, 0) catch {
+                s.deinit(self.gpa);
+                return;
+            };
+            defer self.gpa.free(term);
+            const pty_px = self.ptyPixels(s.ctx.grid.cols, s.ctx.grid.rows);
+            const shell_override: ?[]const u8 = self.runtime_cfg.shell orelse (if (cfg.shell.len > 0) cfg.shell else null);
+            const login_sh = self.runtime_cfg.login_shell orelse cfg.login_shell;
+            const child = pty_mod.spawnShell(
+                s.ctx.grid.cols,
+                s.ctx.grid.rows,
+                pty_px.w,
+                pty_px.h,
+                term,
+                shell_override,
+                login_sh,
+                start_cwd,
+            ) catch {
+                s.deinit(self.gpa);
+                return;
+            };
+            s.pty_pid = child.pid;
+            s.pty_fd = child.fd;
+            s.ctx.onWrite(ptyWrite, @ptrFromInt(@as(usize, @intCast(child.fd))));
+            const idx = self.tabs.add(self.gpa, s) catch {
+                s.deinit(self.gpa);
+                return;
+            };
+            self.enterTab(idx, true);
+        }
+
+        /// Close a tab: reap its shell, free its context, and re-target the
+        /// window to a neighbor when the active tab dies. Last tab exits.
+        fn closeTab(self: *Self, idx: usize) void {
+            if (idx >= self.tabs.count()) return;
+            const s = self.tabs.items.items[idx];
+            const was_active = idx == self.tabs.active;
+            const win_focused = self.ctx.focused;
+            _ = self.tabs.remove(idx);
+            if (self.tabs.count() == 0) {
+                s.deinit(self.gpa);
+                self.running = false;
+                return;
+            }
+            if (was_active) {
+                self.discardActiveUi();
+                self.swapUi(self.activeSurface());
+                self.ctx = &self.activeSurface().ctx;
+                self.ctx.setFocus(win_focused);
+                self.postActivate();
+            } else {
+                // Closing a background tab can hide the auto tab bar: re-fit.
+                self.resizeAllTabs();
+                self.csd_sig = 0;
+                self.needs_render = true;
+            }
+            s.deinit(self.gpa);
+        }
+
+        fn tabConfirmEnabled(self: *const Self) bool {
+            return self.runtime_cfg.tab_close_confirm orelse cfg.tab_close_confirm;
+        }
+
+        fn requestCloseTab(self: *Self, idx: usize) void {
+            if (idx >= self.tabs.count()) return;
+            if (self.tabConfirmEnabled() and self.tabs.items.items[idx].hasRunningCommand()) {
+                self.close_confirm = .{ .tab = idx };
+                self.ctx.grid.markAllDirty();
+                self.needs_render = true;
+                return;
+            }
+            self.closeTab(idx);
+        }
+
+        fn requestCloseWindow(self: *Self) void {
+            if (self.tabConfirmEnabled()) {
+                for (self.tabs.items.items) |s| {
+                    if (s.hasRunningCommand()) {
+                        self.close_confirm = .{ .window = {} };
+                        self.ctx.grid.markAllDirty();
+                        self.needs_render = true;
+                        return;
+                    }
+                }
+            }
+            self.running = false;
+        }
+
+        fn confirmClose(self: *Self) void {
+            const cf = self.close_confirm orelse return;
+            self.close_confirm = null;
+            self.ctx.grid.markAllDirty();
+            switch (cf) {
+                .tab => |i| self.closeTab(i),
+                .window => self.running = false,
+            }
+        }
+
+        fn cancelClose(self: *Self) void {
+            self.close_confirm = null;
+            self.ctx.grid.markAllDirty();
+            self.needs_render = true;
+        }
+
+        /// Spawn a separate zinc process (new window), reusing the shared
+        /// cwd handoff for session-inherit-cwd.
+        fn newWindow(self: *Self) void {
+            publishCwd(self.curCwd());
+            const prog: [*:0]const u8 = "/proc/self/exe";
+            const argv: [*:null]const ?[*:0]const u8 = &.{ prog, null };
+            pty_mod.spawnArgv(prog, argv);
+        }
+
+        fn setTabHover(self: *Self, h: tabbar_mod.Hit) void {
+            var nh: ?usize = null;
+            var nch: ?usize = null;
+            var nph = false;
+            switch (h) {
+                .tab => |i| nh = i,
+                .close => |i| {
+                    nh = i;
+                    nch = i;
+                },
+                .plus => nph = true,
+                .none => {},
+            }
+            if (nh != self.tab_hover or nch != self.tab_close_hover or nph != self.tab_plus_hover) {
+                self.tab_hover = nh;
+                self.tab_close_hover = nch;
+                self.tab_plus_hover = nph;
+                self.needs_render = true;
+            }
+        }
+
+        fn clearTabHover(self: *Self) void {
+            if (self.tab_hover != null or self.tab_close_hover != null or self.tab_plus_hover) {
+                self.tab_hover = null;
+                self.tab_close_hover = null;
+                self.tab_plus_hover = false;
+                self.needs_render = true;
+            }
+        }
+
+        /// True when a pointer at (px, py) is over the tab strip (merged CSD
+        /// row excludes the window-control area on the right).
+        fn overTabStrip(self: *const Self, tl: tabbar_mod.Layout, px: i32, py: i32) bool {
+            return py >= tl.y0 and py < tl.y0 + tl.h and (!self.csd_mode or px < self.width - 108);
         }
 
         fn drawBarText(self: *Self, text: []const u8, fg: u32, x0: i32, y: u32, cw: i32, ch: i32, W: u32, H: u32, dmg: *software.Damage) void {
@@ -2252,6 +2647,163 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     dmgMerge(dmg, gdmg);
                 }
                 x += cw;
+            }
+        }
+
+        /// UTF-8 bar text (tab titles come from OSC 0/2 and may be non-ASCII).
+        /// Advances one cell per codepoint; callers ellipsize by codepoint
+        /// count via tabbar.Layout.titleChars.
+        fn drawBarTextUtf8(self: *Self, text: []const u8, fg: u32, x0: i32, y: u32, cw: i32, ch: i32, W: u32, H: u32, dmg: *software.Damage) void {
+            _ = ch;
+            var x = x0;
+            var i: usize = 0;
+            while (i < text.len) {
+                const len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+                    i += 1;
+                    continue;
+                };
+                if (len == 0 or i + len > text.len) break;
+                const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
+                    i += len;
+                    continue;
+                };
+                i += len;
+                if (cp < 0x20) continue;
+                if (self.glyphFor(cp, .regular)) |g| {
+                    const gdmg = if (g.lcd)
+                        software.blitLcdGlyph(self.pool_pixels, W, H, self.atlas.pixels, self.atlas.size, g.x, g.y, g.w, g.h, g.xoff, g.yoff, x, @as(i32, @intCast(y)) + self.ascent, fg, self.gammaCache())
+                    else
+                        software.blitGlyph(self.pool_pixels, W, H, self.atlas.pixels, self.atlas.size, g.x, g.y, g.w, g.h, g.xoff, g.yoff, x, @as(i32, @intCast(y)) + self.ascent, fg, self.gammaCache());
+                    dmgMerge(dmg, gdmg);
+                }
+                x += cw;
+            }
+        }
+
+        /// Tab title for a tab index: OSC title, else "zinc".
+        fn tabTitle(self: *const Self, idx: usize) []const u8 {
+            const s = self.tabs.items.items[idx];
+            return if (s.ctx.title_len > 0) s.ctx.title[0..s.ctx.title_len] else "zinc";
+        }
+
+        /// Draw the tab strip (merged into the CSD header row, or standalone).
+        fn drawTabBar(self: *Self, W: u32, H: u32, dmg: *software.Damage) void {
+            const tl = self.tabLayout() orelse return;
+            const sh: u32 = @intCast(tl.h);
+            if (!self.csd_mode) {
+                // Standalone strip background + divider (CSD header already
+                // paints its own background when merged).
+                software.fillRect(self.pool_pixels, W, H, 0, 0, W, sh, 0xFF14181B, dmg);
+                software.fillRect(self.pool_pixels, W, H, 0, sh - 1, W, 1, 0xFF252A2E, dmg);
+            }
+            const cw = self.cell_w;
+            const ch = self.cell_h;
+            const accent = 0xFF000000 | (self.link_color & 0xFFFFFF);
+            var i: usize = 0;
+            while (i < tl.n) : (i += 1) {
+                const r = tl.tabRect(i);
+                if (r.x >= @as(i32, @intCast(W))) break;
+                const is_active = i == self.tabs.active;
+                const is_hover = self.tab_hover == i;
+                const rx: u32 = @intCast(@max(0, r.x));
+                const rw: u32 = @intCast(@max(0, @min(r.w, @as(i32, @intCast(W)) - @as(i32, @intCast(rx)))));
+                // Pill: active lighter, hover subtle blend.
+                if (is_active) {
+                    software.fillRect(self.pool_pixels, W, H, rx, @intCast(r.y + 2), rw, sh - 4, 0xFF2A3138, dmg);
+                    software.fillRect(self.pool_pixels, W, H, rx, @intCast(r.y + r.h - 3), rw, 2, accent, dmg);
+                } else if (is_hover) {
+                    software.fillRectBlend(self.pool_pixels, W, H, r.x, r.y + 2, @intCast(@max(0, r.w)), sh - 4, 0x00FFFFFF, 0x14, dmg);
+                }
+                // Activity dot for background tabs with unseen output.
+                var text_x = r.x + 8;
+                if (!is_active and self.tabs.items.items[i].activity) {
+                    software.fillRect(self.pool_pixels, W, H, @intCast(r.x + 5), @intCast(r.y + @divFloor(r.h, 2) - 2), 4, 4, accent, dmg);
+                    text_x = r.x + 13;
+                }
+                // Title (ellipsized by codepoint budget).
+                if (cw > 0 and ch > 0) {
+                    const title = self.tabTitle(i);
+                    const maxc = tl.titleChars(cw);
+                    var shown = title;
+                    var truncated = false;
+                    var count: usize = 0;
+                    var j: usize = 0;
+                    while (j < title.len) {
+                        const l = std.unicode.utf8ByteSequenceLength(title[j]) catch 1;
+                        if (l == 0 or j + l > title.len) break;
+                        if (count == maxc) {
+                            truncated = true;
+                            break;
+                        }
+                        count += 1;
+                        j += l;
+                    }
+                    shown = title[0..j];
+                    const fg: u32 = if (is_active) 0xFFE6E8EA else 0xFFA0A5AA;
+                    const ty: u32 = @intCast(@max(0, r.y + @divFloor(r.h - ch, 2)));
+                    self.drawBarTextUtf8(shown, fg, text_x, ty, cw, ch, W, H, dmg);
+                    if (truncated and maxc > 0) {
+                        self.drawBarTextUtf8("\u{2026}", fg, text_x + @as(i32, @intCast(count)) * cw, ty, cw, ch, W, H, dmg);
+                    }
+                }
+                // Close affordance on active/hovered tabs (wide enough).
+                if (tl.hasClose() and (is_active or is_hover)) {
+                    const cr = tl.closeRect(i);
+                    const close_hover = self.tab_close_hover == i;
+                    if (close_hover) {
+                        software.fillRectBlend(self.pool_pixels, W, H, cr.x, cr.y, @intCast(@max(0, cr.w)), @intCast(@max(0, cr.h)), 0x00FFFFFF, 0x22, dmg);
+                    }
+                    const col: u32 = if (close_hover) 0xFFFFFFFF else 0xFFAAAAAA;
+                    self.drawCsdIcon(.close, cr.x + @divFloor(cr.w, 2), cr.y + @divFloor(cr.h, 2), col, W, H, dmg);
+                }
+            }
+            // "+" new-tab button.
+            const p = tl.plus;
+            if (self.tab_plus_hover) {
+                software.fillRectBlend(self.pool_pixels, W, H, p.x, p.y, @intCast(@max(0, p.w)), @intCast(@max(0, p.h)), 0x00FFFFFF, 0x22, dmg);
+            }
+            const pc: u32 = if (self.tab_plus_hover) 0xFFFFFFFF else 0xFFAAAAAA;
+            const pcx = p.x + @divFloor(p.w, 2);
+            const pcy = p.y + @divFloor(p.h, 2);
+            software.fillRect(self.pool_pixels, W, H, @intCast(pcx - 5), @intCast(pcy), 11, 1, pc, dmg);
+            software.fillRect(self.pool_pixels, W, H, @intCast(pcx), @intCast(pcy - 5), 1, 11, pc, dmg);
+        }
+
+        /// Close-confirm dialog geometry (centered box + two buttons).
+        fn confirmLayout(self: *const Self) struct { box: tabbar_mod.Rect, yes: tabbar_mod.Rect, no: tabbar_mod.Rect } {
+            const bw: i32 = @min(360, @max(240, self.width - 40));
+            const bh: i32 = 110;
+            const bx = @divFloor(self.width - bw, 2);
+            const by = @divFloor(self.height - bh, 2);
+            const btn_w: i32 = @divFloor(bw - 30, 2);
+            const btn_y = by + bh - 40;
+            return .{
+                .box = .{ .x = bx, .y = by, .w = bw, .h = bh },
+                .no = .{ .x = bx + 10, .y = btn_y, .w = btn_w, .h = 30 },
+                .yes = .{ .x = bx + 20 + btn_w, .y = btn_y, .w = btn_w, .h = 30 },
+            };
+        }
+
+        fn drawCloseConfirm(self: *Self, W: u32, H: u32, dmg: *software.Damage) void {
+            if (self.close_confirm == null) return;
+            const l = self.confirmLayout();
+            // Scrim over the terminal area.
+            software.fillRectBlend(self.pool_pixels, W, H, 0, 0, @intCast(W), @intCast(H), 0x00000000, 0x66, dmg);
+            software.fillRect(self.pool_pixels, W, H, @intCast(l.box.x), @intCast(l.box.y), @intCast(l.box.w), @intCast(l.box.h), 0xFF14181B, dmg);
+            software.fillRect(self.pool_pixels, W, H, @intCast(l.box.x), @intCast(l.box.y), @intCast(l.box.w), 1, 0xFF252A2E, dmg);
+            software.fillRectBlend(self.pool_pixels, W, H, l.no.x, l.no.y, @intCast(@max(0, l.no.w)), @intCast(@max(0, l.no.h)), 0x00FFFFFF, 0x18, dmg);
+            software.fillRect(self.pool_pixels, W, H, @intCast(l.yes.x), @intCast(l.yes.y), @intCast(l.yes.w), @intCast(l.yes.h), 0xFFE04343, dmg);
+            const cw = self.cell_w;
+            const ch = self.cell_h;
+            if (cw > 0 and ch > 0) {
+                const msg = switch (self.close_confirm.?) {
+                    .tab => "Close this tab? A command is running.",
+                    .window => "Close window? A command is running.",
+                };
+                self.drawBarText(msg, 0xFFE6E8EA, l.box.x + 12, @intCast(l.box.y + 14), cw, ch, W, H, dmg);
+                self.drawBarText("Enter: close   Esc: cancel", 0xFFA0A5AA, l.box.x + 12, @intCast(l.box.y + 14 + ch + 4), cw, ch, W, H, dmg);
+                self.drawBarText("Cancel", 0xFFE6E8EA, l.no.x + 10, @intCast(l.no.y + @divFloor(30 - ch, 2)), cw, ch, W, H, dmg);
+                self.drawBarText("Close", 0xFFFFFFFF, l.yes.x + 10, @intCast(l.yes.y + @divFloor(30 - ch, 2)), cw, ch, W, H, dmg);
             }
         }
 
@@ -2320,7 +2872,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const divider_col: u32 = 0xFF252A2E;
             software.fillRect(self.pool_pixels, W, H, 0, hh - 1, W, 1, divider_col, dmg);
 
-            // 3. Window title text
+            // 3. Window title text (the tab strip replaces it when shown)
             const title_slice: []const u8 = if (self.ctx.title_len > 0)
                 self.ctx.title[0..self.ctx.title_len]
             else
@@ -2328,7 +2880,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
             const cw = self.cell_w;
             const ch = self.cell_h;
-            if (cw > 0 and ch > 0) {
+            if (cw > 0 and ch > 0 and !self.tabBarVisible()) {
                 const btn_area: i32 = 108; // 3 buttons * 36px
                 const avail_w = @as(i32, @intCast(W)) - btn_area - 20;
                 if (avail_w > 0) {
@@ -2582,12 +3134,26 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ctx.grid.markRowsDirty(@intCast(top), @intCast(bot));
         }
 
-        /// Everything the CSD header paints from; equal sig = same pixels.
+        /// Everything the top chrome (CSD header + tab strip) paints from;
+        /// equal sig = same pixels.
         fn csdSig(self: *const Self, W: u32) u64 {
             var h = std.hash.Wyhash.init(W);
             h.update(self.ctx.title[0..self.ctx.title_len]);
-            const k = [_]u32{ @backingInt(self.csd_hover), @intFromBool(self.is_maximized), self.headerHeight(), @intCast(self.cell_w), @intCast(self.cell_h) };
+            const k = [_]u32{ @backingInt(self.csd_hover), @intFromBool(self.is_maximized), self.chromeHeight(), @intCast(self.cell_w), @intCast(self.cell_h) };
             h.update(std.mem.asBytes(&k));
+            if (self.tabBarVisible()) {
+                const tn: u32 = @intCast(self.tabs.count());
+                const ta: u32 = @intCast(self.tabs.active);
+                const th: u32 = if (self.tab_hover) |i| @intCast(i + 1) else 0;
+                const tc: u32 = if (self.tab_close_hover) |i| @intCast(i + 1) else 0;
+                const tk = [_]u32{ tn, ta, th, tc, @intFromBool(self.tab_plus_hover), self.tabStripHeight() };
+                h.update(std.mem.asBytes(&tk));
+                for (self.tabs.items.items) |s| {
+                    h.update(s.ctx.title[0..s.ctx.title_len]);
+                    h.update(&[_]u8{@intFromBool(s.activity)});
+                }
+            }
+            if (self.close_confirm != null) h.update("confirm");
             return h.final() | 1;
         }
 
@@ -2786,6 +3352,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 (cfg.ime and self.ime.focused and self.ime.preedit_len > 0) or
                 (cfg.scrollbar and (self.sb_show or self.sb_alpha > 0)) or
                 self.menuCpuActive() or
+                (self.close_confirm != null) or
                 (cfg.kitty_gfx and (self.ctx.images.placements.items.len > 0 or self.last_placements_len > 0));
             if (cfg.kitty_gfx) {
                 self.last_placements_len = self.ctx.images.placements.items.len;
@@ -3184,10 +3751,12 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     software.fillRectBlend(self.pool_pixels, W, H, bg.x, bg.thumb_y, @intCast(scrollbar_mod.BAR_W), @intCast(bg.thumb_h), tcol, self.sb_alpha, &dmg);
                 }
             }
-            if (self.csd_mode) {
+            if (self.csd_mode or self.tabBarVisible() or self.close_confirm != null) {
                 const sig = self.csdSig(W);
                 if (full or sig != self.csd_sig) {
-                    self.renderCsd(W, H, &dmg);
+                    if (self.csd_mode) self.renderCsd(W, H, &dmg);
+                    if (self.tabBarVisible()) self.drawTabBar(W, H, &dmg);
+                    self.drawCloseConfirm(W, H, &dmg);
                     self.csd_sig = sig;
                 }
             }
@@ -3218,18 +3787,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (w == self.width and h == self.height) return;
             self.width = w;
             self.height = h;
-            const pad_x = self.currentPadX();
-            const pad_y = self.currentPadY();
-            const hh: i32 = @intCast(self.headerHeight());
-            const cols: u16 = @intCast(@max(15, @divFloor(w - 2 * @as(i32, @intCast(pad_x)), self.cell_w)));
-            const rows: u16 = @intCast(@max(3, @divFloor(h - 2 * @as(i32, @intCast(pad_y)) - hh, self.cell_h)));
-
-            if (cols == self.ctx.grid.cols and rows == self.ctx.grid.rows) {
-                self.ctx.grid.markAllDirty();
-                self.needs_render = true;
-                return;
-            }
-
             // Debounce all interactive resizes by 100ms (Foot parity: resize-delay-ms = 100).
             // Compositors like Hyprland and Sway omit XDG_TOPLEVEL_STATE_RESIZING,
             // so we debounce all size changes while the main loop runs.
@@ -3246,25 +3803,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // settling parked values would reflow + SIGWINCH at a stale
             // intermediate width (the shell repaints against it, then the
             // real size lands mid-repaint and strands erased spans).
-            const pad_x = self.currentPadX();
-            const pad_y = self.currentPadY();
-            const hh: i32 = @intCast(self.headerHeight());
-            const cols: u16 = @intCast(@max(15, @divFloor(self.width - 2 * @as(i32, @intCast(pad_x)), self.cell_w)));
-            const rows: u16 = @intCast(@max(3, @divFloor(self.height - 2 * @as(i32, @intCast(pad_y)) - hh, self.cell_h)));
-            if (cols == self.ctx.grid.cols and rows == self.ctx.grid.rows) {
-                if (cfg.indium and self.ctx.indium.layers.items.len > 0) {
-                    var rbuf: [96]u8 = undefined;
-                    self.queuePtyOut(indium_mod.formatEventResize(&rbuf, self.width, self.height, self.cell_w, self.cell_h));
-                }
-                self.ctx.grid.markAllDirty();
-                self.needs_render = true;
-                return;
-            }
-            self.ctx.resize(cols, rows);
-            if (self.pty_fd >= 0) {
-                const pty_px = self.ptyPixels(cols, rows);
-                pty_mod.resizePty(self.pty_fd, cols, rows, pty_px.w, pty_px.h);
-            }
+            // Every tab shares the window; each reflows with its own alt
+            // padding. resizeAllTabs skips tabs whose cell count is unchanged.
+            self.resizeAllTabs();
             if (cfg.indium and self.ctx.indium.layers.items.len > 0) {
                 var rbuf: [96]u8 = undefined;
                 self.queuePtyOut(indium_mod.formatEventResize(&rbuf, self.width, self.height, self.cell_w, self.cell_h));
@@ -3288,16 +3829,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Find matches reference the other screen's rows; close out.
             if (cfg.find and self.find_active) self.closeFind();
             if (cfg.copy_mode and self.copy_active) self.exitCopyMode();
-            const pad_x = self.currentPadX();
-            const pad_y = self.currentPadY();
-            const hh: i32 = @intCast(self.headerHeight());
-            const cols: u16 = @intCast(@max(15, @divFloor(self.width - 2 * @as(i32, @intCast(pad_x)), self.cell_w)));
-            const rows: u16 = @intCast(@max(3, @divFloor(self.height - 2 * @as(i32, @intCast(pad_y)) - hh, self.cell_h)));
-            if (cols != self.ctx.grid.cols or rows != self.ctx.grid.rows) {
-                self.ctx.resize(cols, rows);
-                if (self.pty_fd >= 0) {
-                    const pty_px = self.ptyPixels(cols, rows);
-                    pty_mod.resizePty(self.pty_fd, cols, rows, pty_px.w, pty_px.h);
+            // Active tab only: its padding flipped with the alt screen.
+            const d = self.gridDimsFor(self.ctx);
+            if (d.cols != self.ctx.grid.cols or d.rows != self.ctx.grid.rows) {
+                self.ctx.resize(d.cols, d.rows);
+                const s = self.activeSurface();
+                if (s.pty_fd >= 0) {
+                    const pty_px = self.ptyPixels(d.cols, d.rows);
+                    pty_mod.resizePty(s.pty_fd, d.cols, d.rows, pty_px.w, pty_px.h);
                 }
             }
             self.needs_render = true;
@@ -3398,7 +3937,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const geo_changed = old.font_size != next.font_size or
                 old.pad_x != next.pad_x or old.pad_y != next.pad_y or
                 old.alt_pad_x != next.alt_pad_x or old.alt_pad_y != next.alt_pad_y;
-            applyReloadColors(&self.ctx, &old, &next);
+            const tab_bar_changed = old.tab_bar != next.tab_bar;
+            // Theme edits apply to every tab, not just the active one.
+            for (self.tabs.items.items) |s| {
+                applyReloadColors(&s.ctx, &old, &next);
+            }
             self.runtime_cfg = next;
             old.deinit(self.gpa);
             self.bg_opacity = self.runtime_cfg.bg_opacity orelse cfg.bg_opacity;
@@ -3407,7 +3950,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.link_color = self.runtime_cfg.link_color orelse cfg.link_color;
             self.cursor_style = self.runtime_cfg.cursor_style orelse cfg.cursor_style;
             self.cursor_blink = self.runtime_cfg.cursor_blink orelse cfg.cursor_blink;
-            self.ctx.blink_enabled = self.cursor_blink;
+            for (self.tabs.items.items) |s| {
+                s.ctx.blink_enabled = self.cursor_blink;
+            }
             self.cursor_thick_px = self.runtime_cfg.cursor_thick_px orelse cfg.cursor_thick_px;
             self.selection_single_cell = self.runtime_cfg.selection_single_cell orelse cfg.selection_single_cell;
             self.find_numbers = self.runtime_cfg.find_match_numbers orelse cfg.find_match_numbers;
@@ -3449,6 +3994,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const pt = self.runtime_cfg.font_size orelse cfg.font_default_size;
                 self.setFontSize(pt);
             }
+            // Tab bar visibility changes the chrome height: reflow all tabs.
+            if (tab_bar_changed) {
+                self.resizeAllTabs();
+                self.csd_sig = 0;
+            }
             if (cfg.indium and self.menu.open) {
                 self.menu.syncConfig(cfg, &self.runtime_cfg, true);
             }
@@ -3476,9 +4026,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.font_size_pt = clamped_pt;
             self.cell_w = self.ft_face.cell_w;
             self.cell_h = self.ft_face.cell_h;
-            // Kitty cursor-advance math needs real cell pixels.
-            self.ctx.cell_w_px = @intCast(@max(1, self.cell_w));
-            self.ctx.cell_h_px = @intCast(@max(1, self.cell_h));
             self.ascent = self.ft_face.ascent;
 
             self.atlas.clear();
@@ -3486,17 +4033,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.glyphs.clearRetainingCapacity();
             self.atlas_gen +%= 1;
 
-            const pad_x = self.currentPadX();
-            const pad_y = self.currentPadY();
-            const hh: i32 = @intCast(self.headerHeight());
-            const cols: u16 = @intCast(@max(15, @divFloor(self.width - 2 * @as(i32, @intCast(pad_x)), self.cell_w)));
-            const rows: u16 = @intCast(@max(3, @divFloor(self.height - 2 * @as(i32, @intCast(pad_y)) - hh, self.cell_h)));
-
-            self.ctx.resize(cols, rows);
-            if (self.pty_fd >= 0) {
-                const pty_px = self.ptyPixels(cols, rows);
-                pty_mod.resizePty(self.pty_fd, cols, rows, pty_px.w, pty_px.h);
+            // Cell metrics are window-shared (one atlas): every tab reflows.
+            // Kitty cursor-advance math needs real cell pixels per tab.
+            for (self.tabs.items.items) |s| {
+                s.ctx.cell_w_px = @intCast(@max(1, self.cell_w));
+                s.ctx.cell_h_px = @intCast(@max(1, self.cell_h));
             }
+            self.resizeAllTabs();
             self.ctx.grid.markAllDirty();
             self.clearHover();
             self.needs_render = true;
@@ -3748,6 +4291,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // drain and writers do full-size bursts instead of partial-write
             // churn on a perpetually near-full buffer (zt parity).
             var pty_buf: [65536]u8 = undefined;
+            // Dynamic poll set: wl + one fd per tab + repeat/config/worker.
+            var fds: std.ArrayList(linux.pollfd) = .empty;
+            defer fds.deinit(self.gpa);
             while (self.running) {
                 while (c.wl_display_prepare_read(self.display) != 0) {
                     if (c.wl_display_dispatch_pending(self.display) < 0) {
@@ -3764,18 +4310,26 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     }
                 }
                 const worker_fd: i32 = if (cfg.indium) self.dmabuf_sub.sockFd() else -1;
-                var fds = [_]linux.pollfd{
-                    .{ .fd = wl_fd, .events = linux.POLL.IN, .revents = 0 },
-                    .{
-                        .fd = self.pty_fd,
-                        .events = linux.POLL.IN | @as(i16, if (self.pty_out_off < self.pty_out_q.items.len) linux.POLL.OUT else 0),
-                        .revents = 0,
-                    },
-                    .{ .fd = self.repeat_fd, .events = linux.POLL.IN, .revents = 0 },
-                    .{ .fd = self.config_fd, .events = linux.POLL.IN, .revents = 0 },
-                    .{ .fd = worker_fd, .events = linux.POLL.IN, .revents = 0 },
+                fds.clearRetainingCapacity();
+                fds.append(self.gpa, .{ .fd = wl_fd, .events = linux.POLL.IN, .revents = 0 }) catch {
+                    self.running = false;
+                    break;
                 };
-                const nfds: usize = 5;
+                const tab_base = fds.items.len;
+                for (self.tabs.items.items) |s| {
+                    const ev: i16 = linux.POLL.IN | @as(i16, if (s.pty_out_off < s.pty_out_q.items.len) linux.POLL.OUT else 0);
+                    fds.append(self.gpa, .{ .fd = s.pty_fd, .events = ev, .revents = 0 }) catch {
+                        self.running = false;
+                        break;
+                    };
+                }
+                if (!self.running) break;
+                const repeat_idx = fds.items.len;
+                fds.append(self.gpa, .{ .fd = self.repeat_fd, .events = linux.POLL.IN, .revents = 0 }) catch {};
+                const config_idx = fds.items.len;
+                fds.append(self.gpa, .{ .fd = self.config_fd, .events = linux.POLL.IN, .revents = 0 }) catch {};
+                const worker_idx = fds.items.len;
+                fds.append(self.gpa, .{ .fd = worker_fd, .events = linux.POLL.IN, .revents = 0 }) catch {};
                 var poll_timeout: i32 = self.ctx.getTimeoutMs();
                 // A pending frame callback arrives on wl_fd (polled): no
                 // timer wake can present before it (present is gated on
@@ -3797,8 +4351,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (self.sbNeedsFrames(context_mod.nowMs())) {
                     poll_timeout = if (poll_timeout < 0) 33 else @min(poll_timeout, 33);
                 }
-                const prc = linux.poll(&fds, nfds, poll_timeout);
-                if (linux.errno(prc) == .SUCCESS and (fds[0].revents & linux.POLL.IN) != 0) {
+                const prc = linux.poll(fds.items.ptr, fds.items.len, poll_timeout);
+                if (linux.errno(prc) == .SUCCESS and (fds.items[0].revents & linux.POLL.IN) != 0) {
                     if (c.wl_display_read_events(self.display) < 0) {
                         self.running = false;
                         break;
@@ -3815,7 +4369,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     self.settleResize();
                 }
 
-                if (cfg.indium and worker_fd >= 0 and (fds[4].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) {
+                if (cfg.indium and worker_fd >= 0 and (fds.items[worker_idx].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) {
                     const out = self.dmabuf_sub.pollWorker(self.display, self.surface);
                     if (out.attached_first) {
                         self.ctx.grid.markAllDirty();
@@ -3824,66 +4378,84 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     if (out.need_render) self.needs_render = true;
                 }
 
-                // Shell gone with nothing left to read: Linux reports HUP
-                // without IN, so the read path below never sees EIO and
-                // poll() returns instantly forever (100% CPU, window stuck
-                // open). Pending output still drains first (IN wins).
-                const pty_rev = fds[1].revents;
-                if ((pty_rev & linux.POLL.IN) == 0 and (pty_rev & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                    self.running = false;
-                    break;
-                }
-                if ((pty_rev & linux.POLL.OUT) != 0) {
-                    self.flushPtyOut();
-                }
-                if ((pty_rev & linux.POLL.IN) != 0) {
-                    self.markActivity();
-                    const drain_t0 = context_mod.nowMs();
-                    while (true) {
-                        const rrc = linux.read(self.pty_fd, &pty_buf, pty_buf.len);
-                        const rerr = linux.errno(rrc);
-                        if (rerr == .AGAIN) break;
-                        if (rerr != .SUCCESS or rrc == 0) {
-                            self.running = false;
-                            break;
-                        }
-                        self.tracePty(pty_buf[0..rrc]);
-                        // Parse first, answerQueries second: replies must go
-                        // out in byte-arrival order. Capability batches (e.g.
-                        // ratatui-image's probe) end with DSR as a terminator;
-                        // answering it before the state machine's own replies
-                        // (kitty OK, 16t) makes readers stop early and fall
-                        // back to halfblocks.
-                        const prev_mouse_mode = self.ctx.mouse_mode;
-                        const prev_alt = self.ctx.alt_active;
-                        const prev_title_len = self.ctx.title_len;
-                        self.ctx.parse(pty_buf[0..rrc]);
-                        self.syncIndiumClearState();
-                        self.ctx.answerQueries(pty_buf[0..rrc]);
-                        if (self.ctx.title_len != prev_title_len and self.toplevel != null) {
-                            var zbuf: [257:0]u8 = undefined;
-                            const tlen = @min(self.ctx.title_len, 256);
-                            @memcpy(zbuf[0..tlen], self.ctx.title[0..tlen]);
-                            zbuf[tlen] = 0;
-                            c.wl_proxy_marshal(@ptrCast(self.toplevel), P.xdg_toplevel.SET_TITLE, zbuf[0..tlen :0].ptr);
-                        }
-                        if (self.ctx.mouse_mode != prev_mouse_mode) {
-                            if (self.ctx.mouse_mode != .off and cfg.selection and self.sel.active) {
-                                self.sel.clear();
+                // Per-tab PTY IO. Every tab parses independently so background
+                // history stays live (Ghostty parity); only the active tab
+                // drives cursor/selection/alt-screen side effects and frames.
+                // HUP/EOF closures are collected and applied after the walk so
+                // removing a tab never invalidates the poll-slot mapping.
+                var closed: [64]usize = undefined;
+                var closed_n: usize = 0;
+                for (self.tabs.items.items, 0..) |s, i| {
+                    const rev = fds.items[tab_base + i].revents;
+                    if ((rev & linux.POLL.OUT) != 0) flushSurfaceOut(s);
+                    if ((rev & linux.POLL.IN) != 0) {
+                        self.markActivity();
+                        const is_active = i == self.tabs.active;
+                        const drain_t0 = context_mod.nowMs();
+                        while (true) {
+                            const rrc = linux.read(s.pty_fd, &pty_buf, pty_buf.len);
+                            const rerr = linux.errno(rrc);
+                            if (rerr == .AGAIN) break;
+                            if (rerr != .SUCCESS or rrc == 0) {
+                                if (closed_n < closed.len) {
+                                    closed[closed_n] = i;
+                                    closed_n += 1;
+                                }
+                                break;
                             }
-                            self.refreshCursor();
+                            self.tracePty(pty_buf[0..rrc]);
+                            // Parse first, answerQueries second: replies must
+                            // go out in byte-arrival order (see ghostty/zt).
+                            const prev_mouse_mode = s.ctx.mouse_mode;
+                            const prev_alt = s.ctx.alt_active;
+                            const prev_title_len = s.ctx.title_len;
+                            s.ctx.parse(pty_buf[0..rrc]);
+                            self.syncIndiumClearStateFor(s);
+                            s.ctx.answerQueries(pty_buf[0..rrc]);
+                            if (s.ctx.title_len != prev_title_len) {
+                                if (is_active) self.updateWindowTitle();
+                                self.needs_render = true; // tab bar label
+                            }
+                            if (is_active) {
+                                if (s.ctx.mouse_mode != prev_mouse_mode) {
+                                    if (s.ctx.mouse_mode != .off and cfg.selection and self.sel.active) {
+                                        self.sel.clear();
+                                    }
+                                    self.refreshCursor();
+                                }
+                                if (s.ctx.alt_active != prev_alt) {
+                                    self.handleAltChange();
+                                }
+                                self.needs_render = true;
+                            } else if (!s.activity) {
+                                s.activity = true;
+                                self.needs_render = true; // activity dot
+                            }
+                            if (context_mod.nowMs() - drain_t0 >= 8) break;
                         }
-                        if (self.ctx.alt_active != prev_alt) {
-                            self.handleAltChange();
+                    }
+                    // Shell gone with nothing left to read: Linux reports HUP
+                    // without IN, so the read path never sees EIO and poll()
+                    // would return instantly forever. Close just this tab.
+                    if ((rev & linux.POLL.IN) == 0 and (rev & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
+                        if (closed_n < closed.len) {
+                            closed[closed_n] = i;
+                            closed_n += 1;
                         }
-                        self.needs_render = true;
-                        if (context_mod.nowMs() - drain_t0 >= 8) break;
                     }
                 }
-                if (self.config_fd >= 0 and (fds[3].revents & linux.POLL.IN) != 0) {
+                if (closed_n > 0) {
+                    var j = closed_n;
+                    while (j > 0) {
+                        j -= 1;
+                        self.closeTab(closed[j]);
+                    }
+                    if (!self.running) break;
+                }
+                if (self.config_fd >= 0 and (fds.items[config_idx].revents & linux.POLL.IN) != 0) {
                     self.drainConfigEvents();
                 }
-                if (self.repeat_fd >= 0 and (fds[2].revents & linux.POLL.IN) != 0) {
+                if (self.repeat_fd >= 0 and (fds.items[repeat_idx].revents & linux.POLL.IN) != 0) {
                     self.markActivity();
                     // Repeat tick: drain the timer and re-emit.
                     var exp: u64 = 0;
@@ -3926,7 +4498,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.sel.beginExtend(self.flow.shown_off);
                 self.needs_render = true;
             }
-            pty_mod.writeAll(self.pty_fd, data);
+            pty_mod.writeAll(self.activeSurface().pty_fd, data);
         }
 
         /// Write-callback bridge: lets Context.emit answer shell queries.
@@ -3947,7 +4519,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn imeRectNow(self: *const Self) [4]i32 {
             const px: i32 = @intCast(self.currentPadX());
             const py: i32 = @intCast(self.currentPadY());
-            const hh: i32 = @intCast(self.headerHeight());
+            const hh: i32 = @intCast(self.chromeHeight());
             var col: i32 = self.ctx.cursor_col;
             if (self.ime.preedit_len > 0) {
                 const t = self.ime.preeditSlice();
@@ -4047,7 +4619,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// Current bar geometry (interpolated offset, so the thumb glides
         /// with the content instead of stepping row to row).
         fn sbGeom(self: *Self) scrollbar_mod.Geom {
-            const hh: i32 = @intCast(self.headerHeight());
+            const hh: i32 = @intCast(self.chromeHeight());
             var g = scrollbar_mod.layout(
                 self.width,
                 self.height - hh,
@@ -4283,6 +4855,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 return;
             }
 
+            // Close-confirm dialog owns the keyboard while shown.
+            if (self.close_confirm != null) {
+                if (sym == K.Return or sym == K.KP_Enter or sym == 'y' or sym == 'Y') {
+                    self.confirmClose();
+                } else if (sym == K.Escape or sym == 'n' or sym == 'N') {
+                    self.cancelClose();
+                }
+                return;
+            }
+
             // Ctrl+, (and Ctrl+Shift+,) always toggles Settings from any mode/app.
             if (cfg.indium and mods.ctrl and !mods.alt and !mods.super and (sym == ',' or (mods.shift and sym == '<'))) {
                 if (self.menu.open) {
@@ -4325,6 +4907,44 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (sym == 'V' or sym == 'v') {
                     self.pasteClipboard();
                     return;
+                }
+            }
+
+            // Tab shortcuts (Ghostty Linux defaults). Navigation chords only
+            // intercept with 2+ tabs so single-tab users keep Ctrl+Tab /
+            // Ctrl+Page / Alt+digit for their shell and apps.
+            if (cfg.tabs) {
+                if (mods.ctrl and mods.shift and (sym == 'T' or sym == 't')) {
+                    self.newTab();
+                    return;
+                }
+                if (mods.ctrl and mods.shift and (sym == 'W' or sym == 'w')) {
+                    self.requestCloseTab(self.tabs.active);
+                    return;
+                }
+                if (mods.ctrl and mods.shift and (sym == 'N' or sym == 'n')) {
+                    self.newWindow();
+                    return;
+                }
+                if (self.tabs.count() >= 2) {
+                    if (mods.ctrl and (sym == K.Tab or sym == K.ISO_Left_Tab)) {
+                        self.cycleTab(if (mods.shift or sym == K.ISO_Left_Tab) -1 else 1);
+                        return;
+                    }
+                    if (mods.ctrl and (sym == K.Page_Down or sym == K.KP_Page_Down)) {
+                        if (mods.shift) self.moveTab(1) else self.cycleTab(1);
+                        return;
+                    }
+                    if (mods.ctrl and (sym == K.Page_Up or sym == K.KP_Page_Up)) {
+                        if (mods.shift) self.moveTab(-1) else self.cycleTab(-1);
+                        return;
+                    }
+                    if (mods.alt and !mods.ctrl and !mods.shift and sym >= '1' and sym <= '9' and
+                        (self.runtime_cfg.tab_alt_digits orelse cfg.tab_alt_digits))
+                    {
+                        self.gotoTab(sym - '0');
+                        return;
+                    }
                 }
             }
 
@@ -5474,9 +6094,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// Live cwd for resolution (OSC 7 buffer, else /proc/<pid>/cwd fallback, else launch PWD).
         fn curCwd(self: *Self) []const u8 {
             if (self.ctx.cwd_len > 0) return self.ctx.cwd_buf[0..self.ctx.cwd_len];
-            if (self.pty_pid > 0) {
-                const fg = if (self.pty_fd >= 0) tcgetpgrp(self.pty_fd) else -1;
-                const target_pid: i32 = if (fg > 0) fg else self.pty_pid;
+            const surf = self.activeSurface();
+            if (surf.pty_pid > 0) {
+                const fg = if (surf.pty_fd >= 0) tcgetpgrp(surf.pty_fd) else -1;
+                const target_pid: i32 = if (fg > 0) fg else surf.pty_pid;
                 var proc_path: [64:0]u8 = undefined;
                 if (std.mem.printSentinel(&proc_path, "/proc/{d}/cwd", .{target_pid}, 0) catch null) |p| {
                     const rc = linux.readlink(p.ptr, &self.proc_cwd_buf, self.proc_cwd_buf.len);
@@ -5726,7 +6347,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn currentShape(self: *Self) u32 {
-            if (self.csd_mode and @divFloor(self.ptr_sy, 256) < self.headerHeight()) {
+            if (@divFloor(self.ptr_sy, 256) < @as(i32, @intCast(self.chromeHeight()))) {
+                if (self.tab_hover != null or self.tab_plus_hover) return P.cursor_shape.SHAPE_POINTER;
                 return P.cursor_shape.SHAPE_DEFAULT;
             }
             const mods = self.currentMods();
@@ -5789,6 +6411,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ptr_inside = false;
             self.cursor_shape = 0;
             self.sb_hover = false;
+            self.clearTabHover();
             if (self.csd_hover != .none) {
                 self.csd_hover = .none;
                 self.needs_render = true;
@@ -5826,6 +6449,22 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.markActivity();
             self.ptr_sx = sx;
             self.ptr_sy = sy;
+
+            // Tab strip hover (merged CSD row or standalone strip).
+            {
+                const px: i32 = @divFloor(sx, 256);
+                const py: i32 = @divFloor(sy, 256);
+                if (self.tabLayout()) |tl| {
+                    if (self.overTabStrip(tl, px, py)) {
+                        self.setTabHover(tl.hit(px, py));
+                        self.csd_hover = .none;
+                        self.clearHover();
+                        self.refreshCursor();
+                        return;
+                    }
+                }
+                self.clearTabHover();
+            }
 
             if (self.csd_mode) {
                 const py: i32 = @divFloor(sy, 256);
@@ -5970,16 +6609,51 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ptr_serial = serial;
             if (!cfg.mouse) return;
 
+            const px: i32 = @divFloor(self.ptr_sx, 256);
+            const py: i32 = @divFloor(self.ptr_sy, 256);
+
+            // Close-confirm dialog owns clicks while shown.
+            if (self.close_confirm != null) {
+                if (button == 0x110 and state == 1) {
+                    const l = self.confirmLayout();
+                    if (l.yes.contains(px, py)) {
+                        self.confirmClose();
+                    } else if (l.no.contains(px, py) or !l.box.contains(px, py)) {
+                        self.cancelClose();
+                    }
+                }
+                return;
+            }
+
+            // Tab strip clicks: activate / close / new. Middle-click closes.
+            if (self.tabLayout()) |tl| {
+                if (self.overTabStrip(tl, px, py)) {
+                    if (state == 1) {
+                        switch (tl.hit(px, py)) {
+                            .tab => |i| {
+                                if (button == 0x110) self.activateTab(i) else if (button == 0x112) self.requestCloseTab(i);
+                            },
+                            .close => |i| {
+                                if (button == 0x110 or button == 0x112) self.requestCloseTab(i);
+                            },
+                            .plus => {
+                                if (button == 0x110) self.newTab();
+                            },
+                            .none => {},
+                        }
+                    }
+                    return;
+                }
+            }
+
             if (self.csd_mode) {
-                const py: i32 = @divFloor(self.ptr_sy, 256);
                 const hh: i32 = @intCast(self.headerHeight());
                 if (py < hh) {
                     if (button == 0x110) { // BTN_LEFT
                         if (state == 1) { // Press
-                            const px: i32 = @divFloor(self.ptr_sx, 256);
                             const btn_w: i32 = 36;
                             if (px >= self.width - btn_w) {
-                                self.running = false;
+                                self.requestCloseWindow();
                                 return;
                             } else if (px >= self.width - btn_w * 2) {
                                 if (self.toplevel) |tl| {
@@ -6229,6 +6903,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // and touchpads alike); once seen, it owns scrolling and this
             // legacy path stands down so notches never step twice.
             if (self.axis_has_v120) return;
+            // Wheel over the tab strip cycles tabs.
+            if (self.tabLayout()) |tl| {
+                const px: i32 = @divFloor(self.ptr_sx, 256);
+                const py: i32 = @divFloor(self.ptr_sy, 256);
+                if (self.overTabStrip(tl, px, py)) {
+                    if (value > 0) self.cycleTab(1) else if (value < 0) self.cycleTab(-1);
+                    return;
+                }
+            }
             const mods = self.currentMods();
             if (cfg.indium and self.menu.open) {
                 const bx: i32 = @divFloor(self.ptr_sx, 256);
@@ -6320,6 +7003,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // proportionally; the legacy axis path stands down after this
             // so nothing ever steps twice).
             self.axis_has_v120 = true;
+            // Wheel notch over the tab strip cycles tabs (touchpad streams
+            // below a full notch are ignored here).
+            if (self.tabLayout()) |tl| {
+                const px: i32 = @divFloor(self.ptr_sx, 256);
+                const py: i32 = @divFloor(self.ptr_sy, 256);
+                if (self.overTabStrip(tl, px, py)) {
+                    if (value120 >= 120) self.cycleTab(1) else if (value120 <= -120) self.cycleTab(-1);
+                    return;
+                }
+            }
             const mods = self.currentMods();
             if (cfg.indium and self.menu.open) {
                 const bx: i32 = @divFloor(self.ptr_sx, 256);
@@ -6506,7 +7199,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn appOnToplevelClose(data: ?*anyopaque, tl: ?*P.XdgToplevel) callconv(.c) void {
             _ = tl;
             const self: *Self = @ptrCast(@alignCast(data));
-            self.running = false;
+            self.requestCloseWindow();
         }
 
         fn appOnToplevelBounds(data: ?*anyopaque, tl: ?*P.XdgToplevel, w: i32, h: i32) callconv(.c) void {
@@ -6668,8 +7361,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Arm repeat for keys configured to repeat in keymap.
             // Clipboard chords never repeat (would re-fire copy/paste).
             const is_clip_chord = (c_held and s_held) and (sym == 'C' or sym == 'c' or sym == 'V' or sym == 'v');
+            // Tab action chords never repeat (would spawn/close tabs or
+            // cycle repeatedly while held).
+            const a_held = xkb_state_mod_name_is_active(self.xkb_state, "Mod1", XKB_STATE_MODS_EFFECTIVE) > 0;
+            const is_tab_chord = cfg.tabs and ((c_held and s_held and (sym == 'T' or sym == 't' or sym == 'W' or sym == 'w' or sym == 'N' or sym == 'n')) or
+                (c_held and (sym == K.Tab or sym == K.ISO_Left_Tab or sym == K.Page_Up or sym == K.Page_Down or sym == K.KP_Page_Up or sym == K.KP_Page_Down)) or
+                (a_held and sym >= '1' and sym <= '9'));
             const repeats = xkb_keymap_key_repeats(self.xkb_map, keycode) == 1;
-            if (repeats and !is_clip_chord and self.repeat_delay > 0 and self.repeat_rate > 0 and self.repeat_fd >= 0) {
+            if (repeats and !is_clip_chord and !is_tab_chord and self.repeat_delay > 0 and self.repeat_rate > 0 and self.repeat_fd >= 0) {
                 self.repeat_sym = sym;
                 self.repeat_keycode = keycode;
                 self.repeat_armed = true;
