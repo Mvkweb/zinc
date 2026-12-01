@@ -4526,21 +4526,20 @@ pub fn App(comptime cfg: config_mod.Config) type {
             };
             var out: [32]u8 = undefined;
             if (key) |k| {
-                // Foot-style paging: Shift+PgUp/PgDn always scrolls; plain
-                // PgUp/PgDn scrolls unless an app owns the screen (alt).
-                if ((k == .page_up or k == .page_down) and (mods.shift or !self.ctx.alt_active)) {
-                    const page: i32 = @max(1, @as(i32, self.ctx.grid.rows) - 1);
-                    const delta: i32 = if (k == .page_up) page else -page;
-                    const before = self.ctx.grid.view_offset;
-                    self.ctx.grid.scrollView(delta);
-                    if (self.ctx.grid.sb_len > 0 and self.ctx.grid.view_offset == before and delta != 0) {
-                        self.flow.bumpOver(if (delta > 0) 1 else -1);
+                if (cfg.scrollback_cap > 0) {
+                    if (input_kb.scrollbackPageDelta(k, mods, self.ctx.alt_active, self.ctx.grid.rows)) |delta| {
+                        const before = self.ctx.grid.view_offset;
+                        self.ctx.grid.scrollView(delta);
+                        if (self.ctx.grid.sb_len > 0 and self.ctx.grid.view_offset == before and delta != 0) {
+                            self.flow.bumpOver(if (delta > 0) 1 else -1);
+                        }
+                        self.clearHover();
+                        if (cfg.scrollbar) {
+                            self.sbBump();
+                        }
+                        self.needs_render = true;
+                        return;
                     }
-                    if (cfg.scrollbar) {
-                        self.sbBump();
-                    }
-                    self.needs_render = true;
-                    return;
                 }
                 self.sendToPty(input_kb.encode(k, mods, false, self.ctx.decckm, &out));
                 return;
