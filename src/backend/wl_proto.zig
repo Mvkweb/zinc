@@ -22,6 +22,7 @@ extern const wl_data_source_interface: c.wl_interface;
 extern const wl_region_interface: c.wl_interface;
 extern const wl_subcompositor_interface: c.wl_interface;
 extern const wl_subsurface_interface: c.wl_interface;
+extern const wl_output_interface: c.wl_interface;
 
 pub const core = struct {
     pub const registry: *const c.wl_interface = &wl_registry_interface;
@@ -40,6 +41,7 @@ pub const core = struct {
     pub const region: *const c.wl_interface = &wl_region_interface;
     pub const subcompositor: *const c.wl_interface = &wl_subcompositor_interface;
     pub const subsurface: *const c.wl_interface = &wl_subsurface_interface;
+    pub const output: *const c.wl_interface = &wl_output_interface;
 
     // Core request opcodes (stable ABI).
     pub const DISPLAY_SYNC: u32 = 0;
@@ -48,6 +50,7 @@ pub const core = struct {
     pub const COMPOSITOR_CREATE_SURFACE: u32 = 0;
     pub const COMPOSITOR_CREATE_REGION: u32 = 1;
     pub const REGION_DESTROY: u32 = 0;
+    pub const OUTPUT_RELEASE: u32 = 0;
     pub const SHM_CREATE_POOL: u32 = 0;
     pub const POOL_CREATE_BUFFER: u32 = 0;
     pub const POOL_DESTROY: u32 = 1;
@@ -57,6 +60,7 @@ pub const core = struct {
     pub const SURFACE_SET_OPAQUE_REGION: u32 = 4;
     pub const SURFACE_SET_INPUT_REGION: u32 = 5;
     pub const SURFACE_COMMIT: u32 = 6;
+    pub const SURFACE_SET_BUFFER_SCALE: u32 = 8;
     pub const SURFACE_DAMAGE_BUFFER: u32 = 9;
     pub const SUBCOMPOSITOR_DESTROY: u32 = 0;
     pub const SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
@@ -124,6 +128,11 @@ pub const Subsurface = opaque {};
 pub const LinuxDmabuf = opaque {};
 pub const LinuxBufferParams = opaque {};
 pub const LinuxDmabufFeedback = opaque {};
+pub const Output = opaque {};
+pub const Viewporter = opaque {};
+pub const Viewport = opaque {};
+pub const FractionalScaleManager = opaque {};
+pub const FractionalScale = opaque {};
 
 /// wl_array mirror (wayland-util). Only size/data are read.
 pub const Array = extern struct {
@@ -263,7 +272,173 @@ pub fn linkAll() void {
     decoration.link(&xdg_toplevel.interface);
     primary_selection.link(core.seat);
     linux_dmabuf.link(core.surface, core.buffer);
+    viewporter.link(core.surface);
+    fractional_scale.link(core.surface);
 }
+
+// ---------------------------------------------------------------------------
+// wp_viewporter / wp_viewport (stable viewporter.xml, version 1).
+// manager requests: destroy=0, get_viewport=1 ("no")
+// viewport requests: destroy=0, set_source=1 ("ffff"), set_destination=2 ("ii")
+// ---------------------------------------------------------------------------
+
+pub const viewporter = struct {
+    pub const version: c_int = 1;
+    pub const DESTROY: u32 = 0;
+    pub const GET_VIEWPORT: u32 = 1;
+    pub const VIEWPORT_DESTROY: u32 = 0;
+    pub const VIEWPORT_SET_SOURCE: u32 = 1;
+    pub const VIEWPORT_SET_DESTINATION: u32 = 2;
+
+    var types_get_viewport = [_]?*const c.wl_interface{ null, null };
+    var manager_methods = [_]c.wl_message{
+        .{ .name = "destroy", .signature = "", .types = null },
+        .{ .name = "get_viewport", .signature = "no", .types = &types_get_viewport },
+    };
+    pub var manager_interface: c.wl_interface = .{
+        .name = "wp_viewporter",
+        .version = version,
+        .method_count = 2,
+        .methods = &manager_methods,
+        .event_count = 0,
+        .events = null,
+    };
+
+    var viewport_methods = [_]c.wl_message{
+        .{ .name = "destroy", .signature = "", .types = null },
+        .{ .name = "set_source", .signature = "ffff", .types = null },
+        .{ .name = "set_destination", .signature = "ii", .types = null },
+    };
+    pub var viewport_interface: c.wl_interface = .{
+        .name = "wp_viewport",
+        .version = version,
+        .method_count = 3,
+        .methods = &viewport_methods,
+        .event_count = 0,
+        .events = null,
+    };
+
+    pub fn link(surface_iface: *const c.wl_interface) void {
+        types_get_viewport[0] = @ptrCast(&viewport_interface);
+        types_get_viewport[1] = @ptrCast(surface_iface);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// wp_fractional_scale_manager_v1 / wp_fractional_scale_v1
+// (fractional-scale-v1.xml, version 1).
+// manager requests: destroy=0, get_fractional_scale=1 ("no")
+// scale requests: destroy=0
+// scale events: preferred_scale=0 ("u") — scale in 1/120ths
+// ---------------------------------------------------------------------------
+
+pub const fractional_scale = struct {
+    pub const version: c_int = 1;
+    pub const MANAGER_DESTROY: u32 = 0;
+    pub const MANAGER_GET_FRACTIONAL_SCALE: u32 = 1;
+    pub const SCALE_DESTROY: u32 = 0;
+    pub const EVENT_PREFERRED_SCALE: u32 = 0;
+
+    var types_get_fractional_scale = [_]?*const c.wl_interface{ null, null };
+    var manager_methods = [_]c.wl_message{
+        .{ .name = "destroy", .signature = "", .types = null },
+        .{ .name = "get_fractional_scale", .signature = "no", .types = &types_get_fractional_scale },
+    };
+    pub var manager_interface: c.wl_interface = .{
+        .name = "wp_fractional_scale_manager_v1",
+        .version = version,
+        .method_count = 2,
+        .methods = &manager_methods,
+        .event_count = 0,
+        .events = null,
+    };
+
+    var scale_methods = [_]c.wl_message{
+        .{ .name = "destroy", .signature = "", .types = null },
+    };
+    var scale_events = [_]c.wl_message{
+        .{ .name = "preferred_scale", .signature = "u", .types = null },
+    };
+    pub var scale_interface: c.wl_interface = .{
+        .name = "wp_fractional_scale_v1",
+        .version = version,
+        .method_count = 1,
+        .methods = &scale_methods,
+        .event_count = 1,
+        .events = &scale_events,
+    };
+
+    pub fn link(surface_iface: *const c.wl_interface) void {
+        types_get_fractional_scale[0] = @ptrCast(&scale_interface);
+        types_get_fractional_scale[1] = @ptrCast(surface_iface);
+    }
+};
+
+/// Shared buffer-scale / wp_viewport state for a wl_surface (main window
+/// surface and Indium GPU subsurfaces).
+pub const SurfaceScaler = struct {
+    viewport: ?*Viewport = null,
+    sent_scale: i32 = 0,
+    sent_vp_w: i32 = -1,
+    sent_vp_h: i32 = -1,
+
+    pub fn attach(self: *SurfaceScaler, vp_mgr: ?*Viewporter, surf: *Surface) void {
+        if (self.viewport != null) return;
+        const mgr = vp_mgr orelse return;
+        self.viewport = @ptrCast(c.wl_proxy_marshal_constructor(
+            @ptrCast(mgr),
+            viewporter.GET_VIEWPORT,
+            &viewporter.viewport_interface,
+            @as(?*anyopaque, null),
+            surf,
+        ));
+    }
+
+    pub fn apply(
+        self: *SurfaceScaler,
+        surf: *Surface,
+        compositor_v: u32,
+        fractional_active: bool,
+        int_scale: i32,
+        logical_w: i32,
+        logical_h: i32,
+    ) void {
+        if (fractional_active and self.viewport != null and logical_w > 0 and logical_h > 0) {
+            if (compositor_v >= 3 and self.sent_scale != 1) {
+                c.wl_proxy_marshal(@ptrCast(surf), core.SURFACE_SET_BUFFER_SCALE, @as(i32, 1));
+                self.sent_scale = 1;
+            }
+            if (self.sent_vp_w != logical_w or self.sent_vp_h != logical_h) {
+                c.wl_proxy_marshal(@ptrCast(self.viewport.?), viewporter.VIEWPORT_SET_DESTINATION, logical_w, logical_h);
+                self.sent_vp_w = logical_w;
+                self.sent_vp_h = logical_h;
+            }
+            return;
+        }
+        if (self.viewport) |vp| {
+            if (self.sent_vp_w != -1 or self.sent_vp_h != -1) {
+                c.wl_proxy_marshal(@ptrCast(vp), viewporter.VIEWPORT_SET_DESTINATION, @as(i32, -1), @as(i32, -1));
+                self.sent_vp_w = -1;
+                self.sent_vp_h = -1;
+            }
+        }
+        if (compositor_v >= 3 and self.sent_scale != int_scale) {
+            c.wl_proxy_marshal(@ptrCast(surf), core.SURFACE_SET_BUFFER_SCALE, int_scale);
+            self.sent_scale = int_scale;
+        }
+    }
+
+    pub fn deinit(self: *SurfaceScaler) void {
+        if (self.viewport) |vp| {
+            c.wl_proxy_marshal(@ptrCast(vp), viewporter.VIEWPORT_DESTROY);
+            c.wl_proxy_destroy(@ptrCast(vp));
+            self.viewport = null;
+        }
+        self.sent_scale = 0;
+        self.sent_vp_w = -1;
+        self.sent_vp_h = -1;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1 (xdg-decoration-unstable-v1,
@@ -824,4 +999,25 @@ test "xdg tables sane + linked" {
     try expectName(linux_dmabuf.types_get_default_feedback[0].?, "zwp_linux_dmabuf_feedback_v1");
     try std.testing.expect(linux_dmabuf.types_create_immed[0] != null);
     try expectName(linux_dmabuf.types_create_immed[0].?, "wl_buffer");
+    // viewporter + fractional-scale-v1: names, counts, linkage, opcodes.
+    try expectName(&viewporter.manager_interface, "wp_viewporter");
+    try expectName(&viewporter.viewport_interface, "wp_viewport");
+    try std.testing.expectEqual(@as(c_int, 2), viewporter.manager_interface.method_count);
+    try std.testing.expectEqual(@as(c_int, 3), viewporter.viewport_interface.method_count);
+    try std.testing.expect(viewporter.types_get_viewport[0] != null);
+    try std.testing.expect(viewporter.types_get_viewport[1] != null);
+    try expectName(viewporter.types_get_viewport[0].?, "wp_viewport");
+    try expectName(viewporter.types_get_viewport[1].?, "wl_surface");
+    try std.testing.expectEqual(@as(u32, 1), viewporter.GET_VIEWPORT);
+    try std.testing.expectEqual(@as(u32, 2), viewporter.VIEWPORT_SET_DESTINATION);
+    try expectName(&fractional_scale.manager_interface, "wp_fractional_scale_manager_v1");
+    try expectName(&fractional_scale.scale_interface, "wp_fractional_scale_v1");
+    try std.testing.expectEqual(@as(c_int, 2), fractional_scale.manager_interface.method_count);
+    try std.testing.expectEqual(@as(c_int, 1), fractional_scale.scale_interface.method_count);
+    try std.testing.expectEqual(@as(c_int, 1), fractional_scale.scale_interface.event_count);
+    try std.testing.expect(fractional_scale.types_get_fractional_scale[0] != null);
+    try std.testing.expect(fractional_scale.types_get_fractional_scale[1] != null);
+    try expectName(fractional_scale.types_get_fractional_scale[0].?, "wp_fractional_scale_v1");
+    try expectName(fractional_scale.types_get_fractional_scale[1].?, "wl_surface");
+    try std.testing.expectEqual(@as(u32, 1), fractional_scale.MANAGER_GET_FRACTIONAL_SCALE);
 }

@@ -145,6 +145,7 @@ pub const SubsurfaceGl = struct {
     fns: ?EglFns = null,
     sub_surface: ?*P.Surface = null,
     subsurface: ?*P.Subsurface = null,
+    scaler: P.SurfaceScaler = .{},
     egl_win: ?*anyopaque = null,
     egl_dpy: ?*anyopaque = null,
     egl_ctx: ?*anyopaque = null,
@@ -374,6 +375,7 @@ pub const SubsurfaceGl = struct {
             fns.close();
             self.fns = null;
         }
+        self.scaler.deinit();
         if (self.subsurface) |sub| {
             c.wl_proxy_marshal(@ptrCast(sub), P.core.SUBSURFACE_DESTROY);
             c.wl_proxy_destroy(@ptrCast(sub));
