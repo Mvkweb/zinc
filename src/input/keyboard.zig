@@ -139,6 +139,21 @@ pub fn encode(key: Key, mods: Mods, kitty_mode: bool, cursor_app: bool, out: []u
     }
 }
 
+/// Foot-style scrollback paging: only unmodified Shift+PageUp/PageDown on
+/// the primary screen scrolls terminal history. Plain PageUp/PageDown (even
+/// on primary screen for `less -X`, `git`, `more`, shells), other modifier
+/// chords, and any PageUp/PageDown on alt-screen forward to the PTY.
+pub fn scrollbackPageDelta(key: Key, mods: Mods, alt_active: bool, rows: u16) ?i32 {
+    if (alt_active) return null;
+    if (!mods.shift or mods.ctrl or mods.alt or mods.super) return null;
+    const page: i32 = @max(1, @as(i32, rows) - 1);
+    return switch (key) {
+        .page_up => page,
+        .page_down => -page,
+        else => null,
+    };
+}
+
 /// xterm modifier parameter: 1 + shift(1) + alt(2) + ctrl(4) [+ super(8)].
 fn modParam(mods: Mods) u8 {
     var m: u8 = 1;
@@ -193,4 +208,40 @@ test "modified keys encode" {
     try std.testing.expectEqualSlices(u8, "\t", encode(.tab, .{}, false, false, &buf));
     try std.testing.expectEqualSlices(u8, "\x1bOP", encode(.f1, .{}, false, false, &buf));
     try std.testing.expectEqualSlices(u8, "\x1b[1;5P", encode(.f1, ctrl, false, false, &buf));
+    // PageUp/PageDown remain CSI even under DECCKM (smkx in pagers like less).
+    try std.testing.expectEqualSlices(u8, "\x1b[5~", encode(.page_up, .{}, false, true, &buf));
+    try std.testing.expectEqualSlices(u8, "\x1b[6~", encode(.page_down, .{}, false, true, &buf));
+    try std.testing.expectEqualSlices(u8, "\x1b[5;2~", encode(.page_up, shift, false, true, &buf));
+    try std.testing.expectEqualSlices(u8, "\x1b[6;2~", encode(.page_down, shift, false, true, &buf));
+}
+
+test "scrollback paging forwards plain and alt-screen PageUp/PageDown" {
+    const shift = Mods{ .shift = true };
+    const ctrl = Mods{ .ctrl = true };
+    const alt = Mods{ .alt = true };
+    const super = Mods{ .super = true };
+    const ctrl_shift = Mods{ .ctrl = true, .shift = true };
+
+    // Plain PageUp/PageDown always forward to the PTY, even on primary screen.
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_up, .{}, false, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_down, .{}, false, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_up, .{}, true, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_down, .{}, true, 24));
+
+    // Only unmodified Shift+PageUp/PageDown on primary screen scrolls history.
+    try std.testing.expectEqual(@as(?i32, 23), scrollbackPageDelta(.page_up, shift, false, 24));
+    try std.testing.expectEqual(@as(?i32, -23), scrollbackPageDelta(.page_down, shift, false, 24));
+    try std.testing.expectEqual(@as(?i32, 1), scrollbackPageDelta(.page_up, shift, false, 1));
+    try std.testing.expectEqual(@as(?i32, -1), scrollbackPageDelta(.page_down, shift, false, 0));
+
+    // Alt-screen apps receive Shift+PageUp/PageDown instead of a no-op scroll.
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_up, shift, true, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_down, shift, true, 24));
+
+    // Other modifier chords and non-page keys always forward.
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_up, ctrl, false, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_down, alt, false, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_up, super, false, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.page_down, ctrl_shift, false, 24));
+    try std.testing.expectEqual(@as(?i32, null), scrollbackPageDelta(.up, shift, false, 24));
 }

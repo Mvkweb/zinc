@@ -32,6 +32,13 @@ pub fn nowMs() i64 {
     return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
+/// Monotonic nanoseconds (raw Linux clock; used for sub-ms render coalescing).
+pub fn nowNs() i64 {
+    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1_000_000_000 + @as(i64, ts.nsec);
+}
+
 pub fn Context(comptime cfg: config_mod.Config) type {
     return struct {
         gpa: std.mem.Allocator,

@@ -247,6 +247,42 @@ pub const AppError = error{
     FontFailed,
 };
 
+/// Foot-style PTY output render coalescer: wait up to `lower_ns` (0.5ms) of
+/// quiet after PTY data before presenting so multi-write updates (e.g. `less`
+/// echoing/clearing multi-byte key sequences or clear-then-redraw bursts)
+/// coalesce into one frame, bounded by `upper_ns` (~8.3ms) when streaming.
+const DelayedRender = struct {
+    const lower_ns: i64 = 500_000;
+    const upper_ns: i64 = 16_666_666 / 2;
+
+    delayed: bool = false,
+    upper_deadline_ns: i64 = 0,
+
+    fn onPtyData(self: *DelayedRender, now_ns: i64) ?i64 {
+        if (!self.delayed) {
+            self.delayed = true;
+            self.upper_deadline_ns = now_ns + upper_ns;
+        }
+        const rem = self.upper_deadline_ns - now_ns;
+        if (rem <= 0) {
+            self.delayed = false;
+            self.upper_deadline_ns = 0;
+            return null;
+        }
+        return @min(lower_ns, rem);
+    }
+
+    fn onTimer(self: *DelayedRender) void {
+        self.delayed = false;
+        self.upper_deadline_ns = 0;
+    }
+
+    fn onPresent(self: *DelayedRender) void {
+        self.delayed = false;
+        self.upper_deadline_ns = 0;
+    }
+};
+
 pub fn App(comptime cfg: config_mod.Config) type {
     const FindVis = struct {
         m: search_mod.Match,
@@ -527,6 +563,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
         repeat_delay: i32 = 0,
         /// Key-repeat timerfd + the pressed key being repeated.
         repeat_fd: i32 = -1,
+        /// Coalescing timerfd for delayed PTY renders (foot lower/upper parity).
+        render_delay_fd: i32 = -1,
+        delayed_render: DelayedRender = .{},
         /// inotify fd watching the config directory for live reload.
         config_fd: i32 = -1,
         repeat_sym: u32 = 0,
@@ -1058,6 +1097,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Key-repeat timer (soft-fail: no repeat, but a working terminal).
             const tfd = linux.timerfd_create(.MONOTONIC, .{ .CLOEXEC = true, .NONBLOCK = true });
             if (linux.errno(tfd) == .SUCCESS) self.repeat_fd = @intCast(tfd);
+            // Delayed-render coalesce timer (soft-fail: immediate present fallback).
+            const rtfd = linux.timerfd_create(.MONOTONIC, .{ .CLOEXEC = true, .NONBLOCK = true });
+            if (linux.errno(rtfd) == .SUCCESS) self.render_delay_fd = @intCast(rtfd);
             self.last_activity_ms = context_mod.nowMs();
             trimMemory();
             self.watchConfig();
@@ -1070,6 +1112,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.pty_fd = -1;
             if (self.repeat_fd >= 0) _ = linux.close(self.repeat_fd);
             self.repeat_fd = -1;
+            if (self.render_delay_fd >= 0) _ = linux.close(self.render_delay_fd);
+            self.render_delay_fd = -1;
             if (self.config_fd >= 0) _ = linux.close(self.config_fd);
             self.config_fd = -1;
             if (self.buffer) |b| {
@@ -3503,6 +3547,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn present(self: *Self) void {
+            self.disarmDelayedRender();
             if (self.pending_resize) |p| {
                 self.pending_resize = null;
                 self.handleResize(p.w, p.h);
@@ -3774,14 +3819,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     .{ .fd = self.repeat_fd, .events = linux.POLL.IN, .revents = 0 },
                     .{ .fd = self.config_fd, .events = linux.POLL.IN, .revents = 0 },
                     .{ .fd = worker_fd, .events = linux.POLL.IN, .revents = 0 },
+                    .{ .fd = self.render_delay_fd, .events = linux.POLL.IN, .revents = 0 },
                 };
-                const nfds: usize = 5;
+                const nfds: usize = 6;
                 var poll_timeout: i32 = self.ctx.getTimeoutMs();
                 // A pending frame callback arrives on wl_fd (polled): no
                 // timer wake can present before it (present is gated on
                 // !frame_pending), and hidden windows may withhold it for
                 // good — a fallback timer just spins at 60Hz.
-                if (self.needs_render and !self.frame_pending) poll_timeout = 0;
+                if (self.needs_render and !self.frame_pending and !self.delayed_render.delayed) poll_timeout = 0;
                 if (self.resize_settle_ms > 0) {
                     const now = context_mod.nowMs();
                     if (now >= self.resize_settle_ms) {
@@ -3824,6 +3870,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     if (out.need_render) self.needs_render = true;
                 }
 
+                var render_due = false;
+                if (self.render_delay_fd >= 0 and (fds[5].revents & linux.POLL.IN) != 0) {
+                    var exp: u64 = 0;
+                    _ = linux.read(self.render_delay_fd, @ptrCast(&exp), 8);
+                    render_due = self.delayed_render.delayed and context_mod.nowNs() >= self.delayed_render.upper_deadline_ns;
+                    self.delayed_render.onTimer();
+                }
+
                 // Shell gone with nothing left to read: Linux reports HUP
                 // without IN, so the read path below never sees EIO and
                 // poll() returns instantly forever (100% CPU, window stuck
@@ -3836,6 +3890,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if ((pty_rev & linux.POLL.OUT) != 0) {
                     self.flushPtyOut();
                 }
+                var saw_pty_data = false;
+                var hit_drain_cap = false;
                 if ((pty_rev & linux.POLL.IN) != 0) {
                     self.markActivity();
                     const drain_t0 = context_mod.nowMs();
@@ -3847,6 +3903,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             self.running = false;
                             break;
                         }
+                        saw_pty_data = true;
                         self.tracePty(pty_buf[0..rrc]);
                         // Parse first, answerQueries second: replies must go
                         // out in byte-arrival order. Capability batches (e.g.
@@ -3877,7 +3934,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             self.handleAltChange();
                         }
                         self.needs_render = true;
-                        if (context_mod.nowMs() - drain_t0 >= 8) break;
+                        if (context_mod.nowMs() - drain_t0 >= 8) {
+                            hit_drain_cap = true;
+                            break;
+                        }
+                    }
+                }
+                if (saw_pty_data and self.render_delay_fd >= 0) {
+                    if (render_due or hit_drain_cap) {
+                        self.disarmDelayedRender();
+                    } else if (self.delayed_render.onPtyData(context_mod.nowNs())) |wait_ns| {
+                        self.renderDelayArm(wait_ns);
+                    } else {
+                        self.renderDelayArm(0);
                     }
                 }
                 if (self.config_fd >= 0 and (fds[3].revents & linux.POLL.IN) != 0) {
@@ -3901,7 +3970,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (self.sbNeedsFrames(context_mod.nowMs())) {
                     self.needs_render = true;
                 }
-                if (self.needs_render and self.configured and !self.frame_pending) {
+                if (self.needs_render and self.configured and !self.frame_pending and !self.delayed_render.delayed) {
                     self.present();
                 }
 
@@ -4038,6 +4107,26 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn repeatDisarm(self: *Self) void {
             self.repeat_armed = false;
             self.repeatSet(0, 0);
+        }
+
+        fn renderDelayArm(self: *Self, ns: i64) void {
+            if (self.render_delay_fd < 0) return;
+            var exp: u64 = 0;
+            _ = linux.read(self.render_delay_fd, @ptrCast(&exp), 8);
+            const clamped = @max(@as(i64, 0), ns);
+            const spec = linux.itimerspec{
+                .it_interval = .{ .sec = 0, .nsec = 0 },
+                .it_value = .{
+                    .sec = @intCast(@divFloor(clamped, 1_000_000_000)),
+                    .nsec = @intCast(@mod(clamped, 1_000_000_000)),
+                },
+            };
+            _ = linux.timerfd_settime(self.render_delay_fd, .{}, &spec, null);
+        }
+
+        fn disarmDelayedRender(self: *Self) void {
+            self.delayed_render.onPresent();
+            self.renderDelayArm(0);
         }
 
         // -- overlay scrollbar -------------------------------------------------
@@ -4526,21 +4615,20 @@ pub fn App(comptime cfg: config_mod.Config) type {
             };
             var out: [32]u8 = undefined;
             if (key) |k| {
-                // Foot-style paging: Shift+PgUp/PgDn always scrolls; plain
-                // PgUp/PgDn scrolls unless an app owns the screen (alt).
-                if ((k == .page_up or k == .page_down) and (mods.shift or !self.ctx.alt_active)) {
-                    const page: i32 = @max(1, @as(i32, self.ctx.grid.rows) - 1);
-                    const delta: i32 = if (k == .page_up) page else -page;
-                    const before = self.ctx.grid.view_offset;
-                    self.ctx.grid.scrollView(delta);
-                    if (self.ctx.grid.sb_len > 0 and self.ctx.grid.view_offset == before and delta != 0) {
-                        self.flow.bumpOver(if (delta > 0) 1 else -1);
+                if (cfg.scrollback_cap > 0) {
+                    if (input_kb.scrollbackPageDelta(k, mods, self.ctx.alt_active, self.ctx.grid.rows)) |delta| {
+                        const before = self.ctx.grid.view_offset;
+                        self.ctx.grid.scrollView(delta);
+                        if (self.ctx.grid.sb_len > 0 and self.ctx.grid.view_offset == before and delta != 0) {
+                            self.flow.bumpOver(if (delta > 0) 1 else -1);
+                        }
+                        self.clearHover();
+                        if (cfg.scrollbar) {
+                            self.sbBump();
+                        }
+                        self.needs_render = true;
+                        return;
                     }
-                    if (cfg.scrollbar) {
-                        self.sbBump();
-                    }
-                    self.needs_render = true;
-                    return;
                 }
                 self.sendToPty(input_kb.encode(k, mods, false, self.ctx.decckm, &out));
                 return;
@@ -6917,4 +7005,30 @@ test "reloadConfig preserves live OSC colors unless config color changed" {
     A.applyReloadColors(&ctx, &edited, &unchanged);
     try std.testing.expectEqual(C.Theme.default.palette[3], ctx.palette[3]);
     try std.testing.expectEqual(C.Theme.default.palette[100], ctx.palette[100]);
+}
+
+test "delayed render coalesces burst within upper bound" {
+    var dr = DelayedRender{};
+    try std.testing.expect(!dr.delayed);
+
+    const t0: i64 = 1_000_000_000;
+    try std.testing.expectEqual(@as(?i64, DelayedRender.lower_ns), dr.onPtyData(t0));
+    try std.testing.expect(dr.delayed);
+
+    // Burst chunks keep pushing the lower quiet window within the upper cap.
+    try std.testing.expectEqual(@as(?i64, DelayedRender.lower_ns), dr.onPtyData(t0 + 200_000));
+    try std.testing.expect(dr.delayed);
+
+    // Near the upper deadline, the wait clamps to the remaining budget.
+    try std.testing.expectEqual(@as(?i64, 100_000), dr.onPtyData(t0 + DelayedRender.upper_ns - 100_000));
+    try std.testing.expect(dr.delayed);
+
+    // Reaching or passing the upper deadline flushes immediately.
+    try std.testing.expectEqual(@as(?i64, null), dr.onPtyData(t0 + DelayedRender.upper_ns));
+    try std.testing.expect(!dr.delayed);
+
+    // Quiet timer expiration also clears delay and starts a fresh window next burst.
+    try std.testing.expectEqual(@as(?i64, DelayedRender.lower_ns), dr.onPtyData(t0 + 20_000_000));
+    dr.onTimer();
+    try std.testing.expect(!dr.delayed);
 }
