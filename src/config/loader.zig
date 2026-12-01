@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const config_mod = @import("../config.zig");
 pub const parser = @import("parser.zig");
 pub const RuntimeConfig = parser.RuntimeConfig;
 
@@ -12,7 +13,7 @@ pub const RuntimeConfig = parser.RuntimeConfig;
 /// Checklist for a new key: parser arm + RuntimeConfig field + template
 /// entry + template test asserts + bump here. Guard tests below enforce
 /// everything except the bump itself.
-pub const CURRENT_CONFIG_VERSION: u32 = 9;
+pub const CURRENT_CONFIG_VERSION: u32 = 10;
 
 /// True when content predates CURRENT_CONFIG_VERSION (a missing or
 /// unparseable stamp counts as v0). Pure helper for headless tests.
@@ -38,7 +39,7 @@ pub const DEFAULT_CONFIG_TEMPLATE =
     \\# still require a new window.
     \\# When new settings ship, Zinc writes an updated reference file to
     \\# config.new next to this file without changing your config.
-    \\config-version = 9
+    \\config-version = 10
     \\
     \\# Shell
     \\# Command or binary to run, such as "fish" or "/bin/zsh".
@@ -89,6 +90,30 @@ pub const DEFAULT_CONFIG_TEMPLATE =
     \\selection-foreground = #0b0f11
     \\cursor-color = #dcdccc
     \\link-color = #8cd0d3
+    \\
+    \\# Color palette (hex format: #RRGGBB). Unset entries keep the
+    \\# built-in palette shown below. Theme-file spellings all work:
+    \\#   regular0-7 / bright0-7   (foot: colors 0-7 and 8-15)
+    \\#   color0-255               (kitty, incl. the 256-color range)
+    \\#   palette = N=#rrggbb      (Ghostty, N = 0-255)
+    \\# Apps may still recolor at runtime (OSC 4); they reset to these
+    \\# values (OSC 104), and editing a key here always takes effect.
+    \\# regular0 = #222222
+    \\# regular1 = #cc9393
+    \\# regular2 = #7f9f7f
+    \\# regular3 = #d0bf8f
+    \\# regular4 = #6ca0a3
+    \\# regular5 = #dc8cc3
+    \\# regular6 = #93e0e3
+    \\# regular7 = #dcdccc
+    \\# bright0 = #666666
+    \\# bright1 = #dca3a3
+    \\# bright2 = #bfebbf
+    \\# bright3 = #f0dfaf
+    \\# bright4 = #8cd0d3
+    \\# bright5 = #fcace3
+    \\# bright6 = #b3ffff
+    \\# bright7 = #ffffff
     \\
     \\# Background opacity from 0.0 (transparent) to 1.0 (opaque).
     \\background-opacity = 0.78
@@ -296,6 +321,22 @@ test "default template parses valid config" {
     try std.testing.expectEqual(@as(?bool, false), cfg.login_shell);
     try std.testing.expectEqual(@as(?u16, null), cfg.window_width);
     try std.testing.expectEqual(@as(?u16, null), cfg.window_height);
+    // Palette entries are documentation only: nothing is pinned, so a
+    // fresh config tracks the built-in palette.
+    for (cfg.palette) |entry| try std.testing.expect(entry == null);
+}
+
+test "template palette comments match built-in defaults" {
+    // Guards drift between the commented examples and config.ansi.
+    const defaults = (config_mod.Config{}).ansi;
+    for (defaults, 0..) |color, i| {
+        var buf: [64]u8 = undefined;
+        const line = if (i < 8)
+            try std.fmt.bufPrint(&buf, "# regular{d} = #{x:0>6}\n", .{ i, color })
+        else
+            try std.fmt.bufPrint(&buf, "# bright{d} = #{x:0>6}\n", .{ i - 8, color });
+        try std.testing.expect(std.mem.indexOf(u8, DEFAULT_CONFIG_TEMPLATE, line) != null);
+    }
 }
 
 test "needsMigration stamps" {
@@ -309,8 +350,9 @@ test "needsMigration stamps" {
     try std.testing.expect(needsMigration("config-version = 6\n"));
     try std.testing.expect(needsMigration("config-version = 7\n"));
     try std.testing.expect(needsMigration("config-version = 8\n"));
+    try std.testing.expect(needsMigration("config-version = 9\n"));
     try std.testing.expect(needsMigration("config-version = banana\n"));
-    try std.testing.expect(!needsMigration("config-version = 9\n"));
+    try std.testing.expect(!needsMigration("config-version = 10\n"));
     try std.testing.expect(!needsMigration("# c\nconfig_version = 99\n"));
     try std.testing.expect(!needsMigration(DEFAULT_CONFIG_TEMPLATE));
 }
@@ -363,12 +405,14 @@ test "outdated config writes config.new once, leaves config alone" {
     var nbuf: [8192]u8 = undefined;
     const nlen = H.readAll(tnew.ptr, &nbuf);
     try std.testing.expect(nlen > 0);
-    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "config-version = 9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "config-version = 10") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "session-inherit-cwd") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "find-match-numbers") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "cursor-glide") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "window-width") != null);
     try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "window-size") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "# regular0 = #222222") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nbuf[0..nlen], "# bright7 = #ffffff") != null);
     var cbuf: [256]u8 = undefined;
     const clen = H.readAll(tcfg.ptr, &cbuf);
     try std.testing.expectEqualStrings("background = #0b0f11\n", cbuf[0..clen]);
@@ -408,7 +452,8 @@ test "template documents every supported key" {
         "smooth-scroll-ms",    "scroll-step",             "selection-single-cell", "find-match-numbers",   "find-number-scale",
         "editor-command",      "editor-command-terminal", "dir-cd-mod",            "dir-open-mod",         "dir-cd-ls",
         "shell",               "login-shell",             "window-width",          "window-height",        "window-size",
-        "session-inherit-cwd", "config-version",
+        "session-inherit-cwd", "config-version",          "regular0",              "regular7",             "bright0",
+        "bright7",             "color0",                  "palette = ",
     };
     for (keys) |k| {
         try std.testing.expect(std.mem.indexOf(u8, DEFAULT_CONFIG_TEMPLATE, k) != null);

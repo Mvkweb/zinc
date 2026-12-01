@@ -5,7 +5,7 @@
 //! - Preserves the centered `30` `zinc` animated Bayer hero + `DitherTabs` pill bar
 //!   with GPU-accelerated Bayer switches (`560ms` radial click ripples) and TTY
 //!   wallpaper-derived theme (`Theme.fromTerminal`).
-//! - Exposes all `config-version = 9` settings across 5 clean categories (`Look`,
+//! - Exposes all `config-version = 10` settings across 5 clean categories (`Look`,
 //!   `Cursor`, `Scroll`, `Editors`, `Window`), emitting atomic config writes so
 //!   the existing kernel `inotify` watcher (`config_fd`) live-reloads changes
 //!   with zero polling.
@@ -3456,7 +3456,7 @@ pub const Menu = struct {
         try appendTextGpu(gpa, instances, glyphs, card_vis, "Zinc 0.2.1", ban.x + 18, ban.y + 72 + y_off_i, th.hero_word, .bold, atlas_size, ga);
         try appendTextGpu(gpa, instances, glyphs, card_vis, "Wayland terminal · Linux", ban.x + 18, ban.y + 96 + y_off_i, th.tab_fg, .regular, atlas_size, ga);
 
-        const cfg_lbl = "config v9";
+        const cfg_lbl = "config v10";
         const cfg_lw = textWidthPx(cfg_lbl, glyphs.cell_w);
         const cfg_bw = cfg_lw + 18;
         const ver_badge = Box{ .x = ban.x + ban.w - cfg_bw - 18, .y = ban.y + 84 + y_off_i, .w = cfg_bw, .h = 24 };
@@ -3562,7 +3562,7 @@ pub const Menu = struct {
         });
         try appendDinkieIconGpu(gpa, instances, card_vis, rc.x + 19, rc.y + 19, 2, DINKIE_RESTORE, if (armed or reset_hov) th.danger else th.tab_fg, ga);
         try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Confirm Reset" else "Restore Defaults", rc.x + 58, rc.y + 13, rc.w - 70, if (armed or reset_hov) th.danger else th.title_fg, .bold, atlas_size, ga);
-        try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Click again to overwrite" else "Reset config-version = 9", rc.x + 58, rc.y + 35, rc.w - 70, th.muted_fg, .regular, atlas_size, ga);
+        try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Click again to overwrite" else "Reset config-version = 10", rc.x + 58, rc.y + 35, rc.w - 70, th.muted_fg, .regular, atlas_size, ga);
 
         // 4. Bottom Borderless Polaris Credits Card (`about-credits-card` with Dinkie pixel heart).
         const cr = Box{ .x = ab.credits.x, .y = ab.credits.y + y_off_i, .w = ab.credits.w, .h = ab.credits.h };
@@ -4100,7 +4100,7 @@ pub const Menu = struct {
             software.fillRoundedRectPremult(buf, W, H, ab.reset_card.x + 12, ab.reset_card.y + 14, 36, 36, 10, th.icon_bg, 255, 0, 0, false, null);
             blitDinkieCpu(buf, W, H, ab.reset_card.x + 19, ab.reset_card.y + 19, 2, DINKIE_RESTORE, if (self.reset_armed_ms > 0) th.danger else th.tab_fg);
             blitTextBoundCpu(buf, W, H, atlas, glyphs, if (self.reset_armed_ms > 0) "Confirm Reset" else "Restore Defaults", ab.reset_card.x + 58, ab.reset_card.y + 13, ab.reset_card.w - 70, th.title_fg, .bold);
-            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Reset config-version = 9", ab.reset_card.x + 58, ab.reset_card.y + 35, ab.reset_card.w - 70, th.muted_fg, .regular);
+            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Reset config-version = 10", ab.reset_card.x + 58, ab.reset_card.y + 35, ab.reset_card.w - 70, th.muted_fg, .regular);
             software.fillRoundedRectPremult(buf, W, H, ab.credits.x, ab.credits.y, ab.credits.w, ab.credits.h, 14, th.tile_bg, 255, 0, 0, false, null);
             software.fillRoundedRectPremult(buf, W, H, ab.credits.x + 12, ab.credits.y + 14, 36, 36, 10, th.icon_bg, 255, 0, 0, false, null);
             blitDinkieCpu(buf, W, H, ab.credits.x + 19, ab.credits.y + 18, 2, DINKIE_HEART, th.accent_hi);
@@ -4243,11 +4243,21 @@ test "menu theme derives accent from TTY palette" {
     try std.testing.expectEqual(@as(u32, Theme.mixRgb(0x050507, pal[0], 64)), th.accent_fg);
 }
 
+/// Advance like a real ~60Hz display. `step` clamps each tick to 50ms
+/// (stall protection), so one big jump would only advance 50ms.
+fn stepTo(m: *Menu, to_ms: i64) void {
+    var t = m.last_step_ms;
+    while (t < to_ms) {
+        t = @min(t + 16, to_ms);
+        _ = m.step(t);
+    }
+}
+
 test "toggleBoolSetting emits live config write and arms switch ripple" {
     var m = Menu{};
     m.openMenu(100);
     m.armClock(100);
-    _ = m.step(1700);
+    stepTo(&m, 1700);
     try std.testing.expect(m.settled());
 
     const act = m.toggleBoolSetting(.cursor_glide, 0.25, 0.75);
@@ -4260,9 +4270,9 @@ test "toggleBoolSetting emits live config write and arms switch ripple" {
     }
     try std.testing.expect(!m.snap.cursor_glide);
     try std.testing.expect(!m.settled());
-    _ = m.step(2000);
+    stepTo(&m, 2000);
     try std.testing.expect(!m.settled()); // radial ripple runs to 560ms
-    _ = m.step(2350);
+    stepTo(&m, 2350);
     try std.testing.expect(m.settled());
 }
 
@@ -4283,7 +4293,7 @@ test "choiceGroupLayout spaces proportional labels cleanly and animates glides" 
 
     m.openMenu(100);
     m.armClock(100);
-    _ = m.step(1700);
+    stepTo(&m, 1700);
     const act = m.applyChoiceSetting(.cursor_style, 1);
     switch (act) {
         .write_config => |cw| {
@@ -4294,7 +4304,7 @@ test "choiceGroupLayout spaces proportional labels cleanly and animates glides" 
     }
     try std.testing.expectEqual(@as(?SettingId, .cursor_style), m.choice_anim_id);
     try std.testing.expect(!m.settled());
-    _ = m.step(2100);
+    stepTo(&m, 2100);
     try std.testing.expect(m.settled());
 }
 

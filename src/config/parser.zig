@@ -29,6 +29,9 @@ pub const RuntimeConfig = struct {
     selection_fg: ?u32 = null,
     cursor_color: ?u32 = null,
     link_color: ?u32 = null,
+    /// Palette overrides for all 256 indexed colors (0-7 regular, 8-15
+    /// bright, 16-255 extended). null keeps the built-in default.
+    palette: [256]?u32 = @splat(null),
     bg_opacity: ?u8 = null,
     cursor_style: ?CursorStyle = null,
     cursor_blink: ?bool = null,
@@ -155,6 +158,52 @@ fn trimQuotes(val: []const u8) []const u8 {
     return s;
 }
 
+/// Palette index from a per-color key, in the spellings theme files for
+/// other terminals use: `regular0`..`regular7` / `bright0`..`bright7`
+/// (foot) and `color0`..`color255` (kitty). Case-insensitive like every
+/// other key; the number must be plain decimal.
+fn paletteKeyIndex(key: []const u8) ?u8 {
+    const families = [_]struct { prefix: []const u8, base: u16, count: u16 }{
+        .{ .prefix = "regular", .base = 0, .count = 8 },
+        .{ .prefix = "bright", .base = 8, .count = 8 },
+        .{ .prefix = "color", .base = 0, .count = 256 },
+    };
+    for (families) |f| {
+        if (key.len <= f.prefix.len or key.len > f.prefix.len + 3) continue;
+        if (!std.ascii.eqlIgnoreCase(key[0..f.prefix.len], f.prefix)) continue;
+        const n = parseDecimal(key[f.prefix.len..]) orelse return null;
+        if (n >= f.count) return null;
+        return @intCast(f.base + n);
+    }
+    return null;
+}
+
+/// 1-3 ASCII digits, nothing else (no sign, no `_`, unlike parseInt).
+fn parseDecimal(s: []const u8) ?u16 {
+    if (s.len == 0 or s.len > 3) return null;
+    var n: u16 = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        n = n * 10 + (ch - '0');
+    }
+    return n;
+}
+
+/// Ghostty form: `palette = N=#rrggbb` (value is everything after the
+/// key's `=`). N is decimal, or 0x/0o/0b-prefixed like Ghostty allows.
+fn parsePaletteEntry(val: []const u8) ?struct { idx: u8, color: u32 } {
+    const eq = std.mem.indexOfScalar(u8, val, '=') orelse return null;
+    const idx_str = std.mem.trim(u8, val[0..eq], " \t");
+    const idx: u8 = if (parseDecimal(idx_str)) |n|
+        (if (n > 255) return null else @intCast(n))
+    else if (idx_str.len > 2 and idx_str[0] == '0')
+        std.fmt.parseInt(u8, idx_str, 0) catch return null
+    else
+        return null;
+    const color = parseColor(stripInlineComment(std.mem.trim(u8, val[eq + 1 ..], " \t"))) orelse return null;
+    return .{ .idx = idx, .color = color };
+}
+
 pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) void {
     var line_it = std.mem.splitScalar(u8, content, '\n');
     while (line_it.next()) |raw_line| {
@@ -206,6 +255,12 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             if (parseColor(val)) |c| cfg.cursor_color = c;
         } else if (std.ascii.eqlIgnoreCase(key, "link-color") or std.ascii.eqlIgnoreCase(key, "link_color")) {
             if (parseColor(val)) |c| cfg.link_color = c;
+        } else if (std.ascii.eqlIgnoreCase(key, "palette")) {
+            // Raw value: `N = #rrggbb` must not lose its color to the
+            // inline-comment stripper (it only sees the color part).
+            if (parsePaletteEntry(std.mem.trim(u8, line[eq_idx + 1 ..], " \t"))) |e| cfg.palette[e.idx] = e.color;
+        } else if (paletteKeyIndex(key)) |idx| {
+            if (parseColor(val)) |c| cfg.palette[idx] = c;
         } else if (std.ascii.eqlIgnoreCase(key, "background-opacity") or std.ascii.eqlIgnoreCase(key, "opacity") or std.ascii.eqlIgnoreCase(key, "background_opacity")) {
             if (parseOpacity(val)) |o| cfg.bg_opacity = o;
         } else if (std.ascii.eqlIgnoreCase(key, "cursor-style") or std.ascii.eqlIgnoreCase(key, "cursor_style")) {
@@ -347,6 +402,47 @@ test "parse color formats" {
     try std.testing.expectEqual(@as(?u32, 0xDCDCCC), parseColor("DCDCCC"));
     try std.testing.expectEqual(@as(?u32, 0xFFFFFF), parseColor("#fff"));
     try std.testing.expectEqual(@as(?u32, 0x112233), parseColor("#123"));
+}
+
+test "parse palette keys" {
+    const text =
+        \\regular0 = #45475a
+        \\regular7 = bac2de
+        \\bright0 = 585b70
+        \\bright7 = #a6adc8 # lavender
+        \\color4 = 0x89b4fa
+        \\color14 = #abcdef
+        \\color200 = #102030
+        \\palette = 5=#bb78d9
+        \\palette = 0x10=#010203
+        \\palette = 255 = #fefefe # comment
+        \\regular8 = #ffffff
+        \\bright9 = #ffffff
+        \\color256 = #ffffff
+        \\color+1 = #ffffff
+        \\color1_0 = #ffffff
+        \\palette = 256=#ffffff
+        \\palette = #ffffff
+        \\palette = 6=nope
+    ;
+    var cfg = RuntimeConfig{};
+    defer cfg.deinit(std.testing.allocator);
+    parse(text, &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 0x45475A), cfg.palette[0]);
+    try std.testing.expectEqual(@as(?u32, 0xBAC2DE), cfg.palette[7]);
+    try std.testing.expectEqual(@as(?u32, 0x585B70), cfg.palette[8]);
+    try std.testing.expectEqual(@as(?u32, 0xA6ADC8), cfg.palette[15]);
+    try std.testing.expectEqual(@as(?u32, 0x89B4FA), cfg.palette[4]);
+    try std.testing.expectEqual(@as(?u32, 0xABCDEF), cfg.palette[14]);
+    try std.testing.expectEqual(@as(?u32, 0x102030), cfg.palette[200]);
+    try std.testing.expectEqual(@as(?u32, 0xBB78D9), cfg.palette[5]);
+    try std.testing.expectEqual(@as(?u32, 0x010203), cfg.palette[16]);
+    try std.testing.expectEqual(@as(?u32, 0xFEFEFE), cfg.palette[255]);
+    // Rejected spellings leave their slots untouched.
+    try std.testing.expect(cfg.palette[1] == null);
+    try std.testing.expect(cfg.palette[6] == null);
+    try std.testing.expect(cfg.palette[9] == null);
+    try std.testing.expect(cfg.palette[10] == null);
 }
 
 test "parse opacity formats" {

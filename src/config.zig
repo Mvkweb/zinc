@@ -61,6 +61,16 @@ pub const Config = struct {
     bg: u32 = 0x0B0F11,
     fg: u32 = 0xDCDCCC,
     cursor_color: u32 = 0xDCDCCC,
+    /// 16-color ANSI palette (0-7 regular, 8-15 bright): foot's
+    /// Zenburn-derived defaults. 16-255 are the standard xterm cube and
+    /// gray ramp. Any of the 256 can be overridden from the config file
+    /// (regularN / brightN / colorN / palette = N=#rrggbb).
+    ansi: [16]u32 = .{
+        0x222222, 0xCC9393, 0x7F9F7F, 0xD0BF8F,
+        0x6CA0A3, 0xDC8CC3, 0x93E0E3, 0xDCDCCC,
+        0x666666, 0xDCA3A3, 0xBFEBBF, 0xF0DFAF,
+        0x8CD0D3, 0xFCACE3, 0xB3FFFF, 0xFFFFFF,
+    },
     // Selection: two flat colors (Ghostty-style), readable on any content.
     selection_bg: u32 = 0xDCDCCC,
     selection_fg: u32 = 0x0B0F11,

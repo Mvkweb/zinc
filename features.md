@@ -52,4 +52,5 @@ A list of what zinc does.
 
 * **Config file.** Settings live in `~/.config/zinc/config` with simple `key = value` lines. Zinc creates it on first launch.
 * **Live reload.** Saving the config applies colors, cursor, animation, padding, font size and text rendering right away. Shell, font family and decorations need a new window.
+* **Color palette.** All 256 indexed colors are configurable, in foot (`regular0-7`/`bright0-7`), kitty (`color0-255`) or Ghostty (`palette = N=#rrggbb`) spelling, so existing theme files and generators work as-is. Unset entries keep the built-in foot palette. Apps can recolor at runtime (OSC 4/10/11/12) and reset back to your configured colors (OSC 104/110/111/112, RIS).
 * **Install and uninstall.** `zig build -Doptimize=ReleaseSafe --prefix ~/.local` installs it. `zig build uninstall --prefix ~/.local` removes it.

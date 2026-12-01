@@ -94,10 +94,16 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         scratch_backing: []u8,
         write_cb: ?WriteCb = null,
         write_user: ?*anyopaque = null,
+        /// Live colors: what rendering reads. Apps change them with
+        /// OSC 4/10/11/12; everything else goes through `base`.
         palette: [256]u32 = @splat(0),
         fg: u32 = cfg.fg,
         bg: u32 = cfg.bg,
         cursor_color: u32 = cfg.cursor_color,
+        /// Configured colors (built-in defaults + config file). OSC 104/
+        /// 110/111/112 and RIS restore the live colors from here. Never
+        /// read on the render path.
+        base: Theme = .default,
         title: [256]u8 = @splat(0),
         title_len: usize = 0,
         /// Cursor blink phase. Reset to visible on any parsed output.
@@ -170,11 +176,6 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             errdefer images.deinit();
             const scratch_backing = try std.heap.page_allocator.alloc(u8, 4 * 1024 * 1024);
             errdefer std.heap.page_allocator.free(scratch_backing);
-            var pal: [256]u32 = undefined;
-            const ansi = defaultAnsi();
-            for (0..256) |idx| {
-                pal[idx] = sgr_mod.palette256(@intCast(idx), ansi);
-            }
             return .{
                 .gpa = gpa,
                 .grid = grid,
@@ -187,7 +188,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 .indium = if (cfg.indium) indium_mod.Registry(cfg).init(gpa) else {},
                 .scratch = scratch_mod.Scratch.init(scratch_backing),
                 .scratch_backing = scratch_backing,
-                .palette = pal,
+                .palette = Theme.default.palette,
                 .fg = cfg.fg,
                 .bg = cfg.bg,
                 .cursor_color = cfg.cursor_color,
@@ -1382,6 +1383,31 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                         }
                     }
                 },
+                .palette_reset => {
+                    // OSC 104 [; idx]* — no indices resets the whole palette.
+                    if (parts.payload.len == 0) {
+                        self.palette = self.base.palette;
+                    } else {
+                        var it = std.mem.splitScalar(u8, parts.payload, ';');
+                        while (it.next()) |idx_str| {
+                            const idx = std.fmt.parseInt(u8, idx_str, 10) catch continue;
+                            self.palette[idx] = self.base.palette[idx];
+                        }
+                    }
+                    self.grid.markAllDirty();
+                },
+                .reset_fg => {
+                    self.fg = self.base.fg;
+                    self.grid.markAllDirty();
+                },
+                .reset_bg => {
+                    self.bg = self.base.bg;
+                    self.grid.markAllDirty();
+                },
+                .reset_cursor => {
+                    self.cursor_color = self.base.cursor;
+                    self.grid.markAllDirty();
+                },
                 .hyperlink => {
                     // OSC 8 ; params ; URI — empty URI closes the link.
                     const semi = std.mem.indexOfScalar(u8, parts.payload, ';');
@@ -1948,14 +1974,61 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             return c;
         }
 
-        fn defaultAnsi() [16]u32 {
-            // foot default palette (Zenburn-derived).
-            return .{
-                0x222222, 0xCC9393, 0x7F9F7F, 0xD0BF8F,
-                0x6CA0A3, 0xDC8CC3, 0x93E0E3, 0xDCDCCC,
-                0x666666, 0xDCA3A3, 0xBFEBBF, 0xF0DFAF,
-                0x8CD0D3, 0xFCACE3, 0xB3FFFF, 0xFFFFFF,
-            };
+        /// Configured color set. `default` is the compile-time theme:
+        /// `cfg.ansi` for 0-15, the standard xterm cube/ramp for 16-255.
+        pub const Theme = struct {
+            palette: [256]u32,
+            fg: u32 = cfg.fg,
+            bg: u32 = cfg.bg,
+            cursor: u32 = cfg.cursor_color,
+
+            pub const default: Theme = .{ .palette = blk: {
+                @setEvalBranchQuota(10_000);
+                var pal: [256]u32 = undefined;
+                for (0..256) |idx| pal[idx] = sgr_mod.palette256(@intCast(idx), cfg.ansi);
+                break :blk pal;
+            } };
+        };
+
+        /// Configured-color setters (startup, config reload, settings
+        /// menu). Each updates the base and the live value, so a config
+        /// edit always shows even if an app had overridden that color.
+        /// They don't mark the grid dirty: callers batch many edits and
+        /// call `grid.markAllDirty()` once.
+        pub fn setBasePalette(self: *Self, idx: u8, c: u32) void {
+            self.base.palette[idx] = c;
+            self.palette[idx] = c;
+        }
+
+        pub fn setBaseFg(self: *Self, c: u32) void {
+            self.base.fg = c;
+            self.fg = c;
+        }
+
+        pub fn setBaseBg(self: *Self, c: u32) void {
+            self.base.bg = c;
+            self.bg = c;
+        }
+
+        pub fn setBaseCursor(self: *Self, c: u32) void {
+            self.base.cursor = c;
+            self.cursor_color = c;
+        }
+
+        /// Replace the configured theme and drop every app override
+        /// (Restore Defaults).
+        pub fn setTheme(self: *Self, theme: Theme) void {
+            self.base = theme;
+            self.resetColors();
+        }
+
+        /// Drop every app color override (RIS, OSC 104 with no params).
+        fn resetColors(self: *Self) void {
+            self.palette = self.base.palette;
+            self.fg = self.base.fg;
+            self.bg = self.base.bg;
+            self.cursor_color = self.base.cursor;
+            self.grid.markAllDirty();
         }
 
         fn linefeed(self: *Self) void {
@@ -2244,6 +2317,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.grid.clearScreen(blank);
             self.grid.offset = 0;
             self.grid.alt_offset = 0;
+            self.resetColors();
             self.pen = .{};
             self.refreshPenCell();
             self.cursor_col = 0;
@@ -3206,6 +3280,70 @@ test "modifyOtherKeys query leaves no underline" {
             try std.testing.expect(c.ul_style == .none);
         }
     }
+}
+
+test "ansi palette initializes from config defaults" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    // foot palette: the default look must not change.
+    try std.testing.expectEqual(@as(u32, 0x222222), ctx.palette[0]);
+    try std.testing.expectEqual(@as(u32, 0xDCDCCC), ctx.palette[7]);
+    try std.testing.expectEqual(@as(u32, 0x666666), ctx.palette[8]);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF), ctx.palette[15]);
+    // Extended range stays the xterm cube / gray ramp.
+    try std.testing.expectEqual(@as(u32, 0x000000), ctx.palette[16]);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF), ctx.palette[231]);
+    try std.testing.expectEqual(@as(u32, 0x080808), ctx.palette[232]);
+    try std.testing.expectEqualSlices(u32, &ctx.palette, &ctx.base.palette);
+}
+
+test "osc 104/110/111/112 restore configured colors, not built-ins" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    // Config file sets color 1 and the background.
+    ctx.setBasePalette(1, 0x112233);
+    ctx.setBaseBg(0x101010);
+    // App overrides them (and others) at runtime.
+    ctx.parse("\x1b]4;1;#ff0000;2;#00ff00;200;#0000ff\x1b\\");
+    ctx.parse("\x1b]10;#aaaaaa\x1b\\\x1b]11;#bbbbbb\x1b\\\x1b]12;#cccccc\x07");
+    try std.testing.expectEqual(@as(u32, 0xFF0000), ctx.palette[1]);
+    try std.testing.expectEqual(@as(u32, 0xBBBBBB), ctx.bg);
+
+    // Selective reset: only listed indices.
+    ctx.parse("\x1b]104;1;200\x07");
+    try std.testing.expectEqual(@as(u32, 0x112233), ctx.palette[1]);
+    try std.testing.expectEqual(@as(u32, 0x00FF00), ctx.palette[2]);
+    try std.testing.expectEqual(ctx.base.palette[200], ctx.palette[200]);
+
+    // Bare OSC 104 resets the rest.
+    ctx.parse("\x1b]104\x07");
+    try std.testing.expectEqualSlices(u32, &ctx.base.palette, &ctx.palette);
+
+    ctx.parse("\x1b]110\x07\x1b]111\x1b\\\x1b]112\x07");
+    try std.testing.expectEqual(@as(u32, 0xDCDCCC), ctx.fg);
+    try std.testing.expectEqual(@as(u32, 0x101010), ctx.bg);
+    try std.testing.expectEqual(@as(u32, 0xDCDCCC), ctx.cursor_color);
+}
+
+test "RIS drops app colors, keeps configured theme" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.setBasePalette(4, 0x445566);
+    ctx.parse("\x1b]4;4;#ffffff\x07\x1b]11;#123456\x07");
+    ctx.parse("\x1bc");
+    try std.testing.expectEqual(@as(u32, 0x445566), ctx.palette[4]);
+    try std.testing.expectEqual(@as(u32, 0x0B0F11), ctx.bg);
+}
+
+test "setTheme replaces configured colors and drops overrides" {
+    const C = Context(.{});
+    var ctx = try C.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.setBasePalette(3, 0xABCDEF);
+    ctx.parse("\x1b]4;5;#ffffff\x07");
+    ctx.setTheme(C.Theme.default);
+    try std.testing.expectEqualSlices(u32, &C.Theme.default.palette, &ctx.palette);
+    try std.testing.expectEqualSlices(u32, &C.Theme.default.palette, &ctx.base.palette);
 }
 
 test "osc 4 and osc 10/11/12 dynamic palette" {

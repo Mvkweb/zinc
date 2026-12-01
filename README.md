@@ -36,7 +36,7 @@ Normally `zinc` only uses CPU shared memory with no OpenGL driver loaded. When a
 # require a new window.
 # When new settings ship, Zinc writes an updated reference file to
 # config.new next to this file without changing your config.
-config-version = 8
+config-version = 10
 
 # Shell
 # Command or binary to run, such as "fish" or "/bin/zsh".
@@ -87,6 +87,30 @@ selection-background = #dcdccc
 selection-foreground = #0b0f11
 cursor-color = #dcdccc
 link-color = #8cd0d3
+
+# Color palette (hex format: #RRGGBB). Unset entries keep the
+# built-in palette shown below. Theme-file spellings all work:
+#   regular0-7 / bright0-7   (foot: colors 0-7 and 8-15)
+#   color0-255               (kitty, incl. the 256-color range)
+#   palette = N=#rrggbb      (Ghostty, N = 0-255)
+# Apps may still recolor at runtime (OSC 4); they reset to these
+# values (OSC 104), and editing a key here always takes effect.
+# regular0 = #222222
+# regular1 = #cc9393
+# regular2 = #7f9f7f
+# regular3 = #d0bf8f
+# regular4 = #6ca0a3
+# regular5 = #dc8cc3
+# regular6 = #93e0e3
+# regular7 = #dcdccc
+# bright0 = #666666
+# bright1 = #dca3a3
+# bright2 = #bfebbf
+# bright3 = #f0dfaf
+# bright4 = #8cd0d3
+# bright5 = #fcace3
+# bright6 = #b3ffff
+# bright7 = #ffffff
 
 # Background opacity from 0.0 (transparent) to 1.0 (opaque).
 background-opacity = 0.78
