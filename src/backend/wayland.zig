@@ -426,6 +426,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         tab_plus_hover: bool = false,
         /// Pending close confirmation (running command guard).
         close_confirm: ?CloseConfirm = null,
+        close_confirm_hover: enum(u2) { none, cancel, close } = .none,
 
         ft_face: ft_mod.Face,
         atlas: atlas_mod.Atlas,
@@ -2799,6 +2800,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .tab => |cidx| {
                     if (cidx == idx) {
                         self.close_confirm = null;
+                        self.close_confirm_hover = .none;
                     } else if (idx < cidx) {
                         self.close_confirm = .{ .tab = cidx - 1 };
                     }
@@ -2834,7 +2836,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (idx >= self.tabs.count()) return;
             if (self.tabConfirmEnabled() and self.tabs.items.items[idx].hasRunningCommand()) {
                 self.close_confirm = .{ .tab = idx };
+                self.close_confirm_hover = .none;
                 self.ctx.grid.markAllDirty();
+                self.refreshCursor();
                 self.needs_render = true;
                 return;
             }
@@ -2846,7 +2850,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 for (self.tabs.items.items) |s| {
                     if (s.hasRunningCommand()) {
                         self.close_confirm = .{ .window = {} };
+                        self.close_confirm_hover = .none;
                         self.ctx.grid.markAllDirty();
+                        self.refreshCursor();
                         self.needs_render = true;
                         return;
                     }
@@ -2858,7 +2864,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn confirmClose(self: *Self) void {
             const cf = self.close_confirm orelse return;
             self.close_confirm = null;
+            self.close_confirm_hover = .none;
             self.ctx.grid.markAllDirty();
+            self.refreshCursor();
             switch (cf) {
                 .tab => |i| self.closeTab(i),
                 .window => self.running = false,
@@ -2867,7 +2875,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         fn cancelClose(self: *Self) void {
             self.close_confirm = null;
+            self.close_confirm_hover = .none;
             self.ctx.grid.markAllDirty();
+            self.refreshCursor();
             self.needs_render = true;
         }
 
@@ -3176,8 +3186,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Scrim over the terminal area, matching Escape UI card styling.
             software.fillRectBlend(self.pool_pixels, W, H, 0, 0, @intCast(W), @intCast(H), th.scrim_bg, 0x82, dmg);
             self.fillRoundedDmg(W, H, l.box.x, l.box.y, l.box.w, l.box.h, card_rad, th.card_bg, 248, th.card_border, 235, true, dmg);
-            self.fillRoundedDmg(W, H, l.no.x, l.no.y, l.no.w, l.no.h, btn_rad, th.tile_bg, 245, th.keycap_border, 210, true, dmg);
-            self.fillRoundedDmg(W, H, l.yes.x, l.yes.y, l.yes.w, l.yes.h, btn_rad, th.danger, 230, th.danger, 255, true, dmg);
+            const no_fill = if (self.close_confirm_hover == .cancel) th.tile_hover else th.tile_bg;
+            const no_border = if (self.close_confirm_hover == .cancel) th.card_border else th.keycap_border;
+            const yes_fill = if (self.close_confirm_hover == .close) menu_mod.Theme.mixRgb(th.danger, 0xFFFFFF, 36) else th.danger;
+            self.fillRoundedDmg(W, H, l.no.x, l.no.y, l.no.w, l.no.h, btn_rad, no_fill, 245, no_border, 220, true, dmg);
+            self.fillRoundedDmg(W, H, l.yes.x, l.yes.y, l.yes.w, l.yes.h, btn_rad, yes_fill, if (self.close_confirm_hover == .close) 248 else 230, yes_fill, 255, true, dmg);
             const cw = self.cell_w;
             const ch = self.cell_h;
             if (cw > 0 and ch > 0) {
@@ -3569,7 +3582,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     h.update(&[_]u8{@intFromBool(s.activity)});
                 }
             }
-            if (self.close_confirm != null) h.update("confirm");
+            if (self.close_confirm != null) {
+                h.update("confirm");
+                h.update(&[_]u8{@backingInt(self.close_confirm_hover)});
+            }
             return h.final() | 1;
         }
 
@@ -6500,6 +6516,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ptr_sy = sy;
             if (self.ptr_inside) {
                 self.cursor_shape = 0;
+                _ = self.updateConfirmHover(sx, sy);
                 self.refreshCursor();
             }
         }
@@ -6896,6 +6913,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn currentShape(self: *Self) u32 {
+            if (self.close_confirm != null) {
+                const l = self.confirmLayout();
+                const px = self.ptrPxX(self.ptr_sx);
+                const py = self.ptrPxY(self.ptr_sy);
+                if (l.yes.contains(px, py) or l.no.contains(px, py)) return P.cursor_shape.SHAPE_POINTER;
+                return P.cursor_shape.SHAPE_DEFAULT;
+            }
             if (self.ptrPxY(self.ptr_sy) < @as(i32, @intCast(self.chromeHeight()))) {
                 if (self.tab_hover != null or self.tab_plus_hover) return P.cursor_shape.SHAPE_POINTER;
                 return P.cursor_shape.SHAPE_DEFAULT;
@@ -6961,6 +6985,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.cursor_shape = 0;
             self.sb_hover = false;
             self.clearTabHover();
+            if (self.close_confirm_hover != .none) {
+                self.close_confirm_hover = .none;
+                self.needs_render = true;
+            }
             if (self.csd_hover != .none) {
                 self.csd_hover = .none;
                 self.needs_render = true;
@@ -6991,6 +7019,28 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
         }
 
+        fn updateConfirmHover(self: *Self, sx: i32, sy: i32) bool {
+            if (self.close_confirm == null) return false;
+            const px: i32 = self.ptrPxX(sx);
+            const py: i32 = self.ptrPxY(sy);
+            const l = self.confirmLayout();
+            const next_hover: @TypeOf(self.close_confirm_hover) = if (l.yes.contains(px, py))
+                .close
+            else if (l.no.contains(px, py))
+                .cancel
+            else
+                .none;
+            if (next_hover != self.close_confirm_hover) {
+                self.close_confirm_hover = next_hover;
+                self.needs_render = true;
+            }
+            self.clearTabHover();
+            self.csd_hover = .none;
+            self.clearHover();
+            self.refreshCursor();
+            return true;
+        }
+
         fn appOnPointerMotion(data: ?*anyopaque, pointer: ?*P.Pointer, time: u32, sx: i32, sy: i32) callconv(.c) void {
             _ = pointer;
             _ = time;
@@ -6998,6 +7048,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.markActivity();
             self.ptr_sx = sx;
             self.ptr_sy = sy;
+
+            if (self.updateConfirmHover(sx, sy)) return;
 
             // Tab strip hover (merged CSD row or standalone strip).
             {
