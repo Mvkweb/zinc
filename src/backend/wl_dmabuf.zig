@@ -100,6 +100,7 @@ pub const SubsurfaceDmabuf = struct {
 
     sub_surface: ?*P.Surface = null,
     subsurface: ?*P.Subsurface = null,
+    scaler: P.SurfaceScaler = .{},
 
     win_w: i32 = 0,
     win_h: i32 = 0,
@@ -820,6 +821,7 @@ pub const SubsurfaceDmabuf = struct {
             }
             s.* = .{};
         }
+        self.scaler.deinit();
         if (self.subsurface) |sub| {
             c.wl_proxy_marshal(@ptrCast(sub), P.core.SUBSURFACE_DESTROY);
             c.wl_proxy_destroy(@ptrCast(sub));

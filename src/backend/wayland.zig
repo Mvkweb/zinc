@@ -283,6 +283,126 @@ const DelayedRender = struct {
     }
 };
 
+const OutputEntry = struct {
+    name: u32 = 0,
+    proxy: ?*P.Output = null,
+    version: u32 = 1,
+    scale: i32 = 1,
+    on_surface: bool = false,
+    enter_seq: u64 = 0,
+};
+
+/// Scale tracker mirroring Foot's precedence:
+/// wp_fractional_scale_v1 -> wl_surface.preferred_buffer_scale -> most recently
+/// entered wl_output -> remembered scale / first output -> 1.0.
+const ScaleState = struct {
+    compositor_v: u32 = 1,
+    has_fractional_proto: bool = false,
+    fractional_120: u32 = 0,
+    preferred_buffer_scale: i32 = 0,
+    last_scale_120: u32 = 120,
+    next_enter_seq: u64 = 1,
+    outputs: [16]OutputEntry = @splat(.{}),
+
+    fn usingFractional(self: *const ScaleState) bool {
+        return self.has_fractional_proto and self.fractional_120 > 0;
+    }
+
+    fn effectiveScale120(self: *const ScaleState) u32 {
+        if (self.usingFractional()) {
+            return @max(@as(u32, 30), self.fractional_120);
+        }
+        if (self.preferred_buffer_scale > 0) {
+            return @as(u32, @intCast(self.preferred_buffer_scale)) * 120;
+        }
+        var best_seq: u64 = 0;
+        var best_scale: i32 = 0;
+        for (self.outputs) |o| {
+            if (o.name != 0 and o.on_surface and o.enter_seq >= best_seq) {
+                best_seq = o.enter_seq;
+                best_scale = o.scale;
+            }
+        }
+        if (best_scale > 0) {
+            return @as(u32, @intCast(best_scale)) * 120;
+        }
+        if (self.last_scale_120 != 120) return self.last_scale_120;
+        for (self.outputs) |o| {
+            if (o.name != 0 and o.scale > 0) {
+                return @as(u32, @intCast(o.scale)) * 120;
+            }
+        }
+        return 120;
+    }
+
+    fn addOutput(self: *ScaleState, name: u32, proxy: *P.Output, version: u32) bool {
+        for (&self.outputs) |*o| {
+            if (o.name == 0) {
+                o.* = .{ .name = name, .proxy = proxy, .version = version };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn removeOutput(self: *ScaleState, name: u32) ?OutputEntry {
+        for (&self.outputs) |*o| {
+            if (o.name == name) {
+                const copy = o.*;
+                o.* = .{};
+                return copy;
+            }
+        }
+        return null;
+    }
+
+    fn setOutputScale(self: *ScaleState, proxy: ?*P.Output, factor: i32) void {
+        const p = proxy orelse return;
+        for (&self.outputs) |*o| {
+            if (o.proxy == p) {
+                o.scale = @max(@as(i32, 1), factor);
+                return;
+            }
+        }
+    }
+
+    fn setSurfacePresence(self: *ScaleState, proxy: ?*P.Output, entered: bool) bool {
+        const p = proxy orelse return false;
+        for (&self.outputs) |*o| {
+            if (o.proxy == p) {
+                o.on_surface = entered;
+                if (entered) {
+                    o.enter_seq = self.next_enter_seq;
+                    self.next_enter_seq +%= 1;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+fn scalePxVal(logical: i32, scale_120: u32) i32 {
+    if (logical <= 0) return 0;
+    return @intCast(@max(@as(i64, 1), @divFloor(@as(i64, logical) * @as(i64, scale_120) + 60, 120)));
+}
+
+fn unscalePxCeilVal(phys: i32, scale_120: u32) i32 {
+    if (phys <= 0) return 0;
+    const s: i64 = @max(@as(i64, 1), @as(i64, scale_120));
+    return @intCast(@max(@as(i64, 1), @divFloor(@as(i64, phys) * 120 + s - 1, s)));
+}
+
+fn unscalePxVal(phys: i32, scale_120: u32) i32 {
+    if (phys <= 0) return 0;
+    const s: i64 = @max(@as(i64, 1), @as(i64, scale_120));
+    return @intCast(@divFloor(@as(i64, phys) * 120 + @divFloor(s, 2), s));
+}
+
+fn fixedToPxVal(fixed24_8: i32, scale_120: u32) i32 {
+    return @intCast(@divFloor(@as(i64, fixed24_8) * @as(i64, scale_120), 256 * 120));
+}
+
 pub fn App(comptime cfg: config_mod.Config) type {
     const FindVis = struct {
         m: search_mod.Match,
@@ -506,6 +626,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
         wbl: WmBaseListener = undefined,
         xsl: XdgSurfaceListener = undefined,
         tll: ToplevelListener = undefined,
+        surl: SurfaceListener = undefined,
+        ol: OutputListener = undefined,
+        fscl: FractionalScaleListener = undefined,
         fbl: FrameListener = undefined,
         kbl: KeyboardListener = undefined,
         sll: SeatListener = undefined,
@@ -528,6 +651,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         width: i32 = 0,
         height: i32 = 0,
+        logical_w: i32 = 0,
+        logical_h: i32 = 0,
+        scale_120: u32 = 120,
+        scale_state: ScaleState = .{},
+        viewporter: ?*P.Viewporter = null,
+        fractional_scale_mgr: ?*P.FractionalScaleManager = null,
+        fractional_scale: ?*P.FractionalScale = null,
+        main_scaler: P.SurfaceScaler = .{},
+        name_viewporter: u32 = 0,
+        name_fractional_scale: u32 = 0,
         configured: bool = false,
         running: bool = true,
         needs_render: bool = true,
@@ -590,17 +723,55 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         const Self = @This();
 
+        fn scaleFactor(self: *const Self) f32 {
+            return @as(f32, @floatFromInt(self.scale_120)) / 120.0;
+        }
+
+        fn intScale(self: *const Self) i32 {
+            return @intCast(@max(@as(u32, 1), (self.scale_120 + 60) / 120));
+        }
+
+        fn scalePx(self: *const Self, logical: i32) i32 {
+            return scalePxVal(logical, self.scale_120);
+        }
+
+        fn unscalePx(self: *const Self, phys: i32) i32 {
+            return unscalePxVal(phys, self.scale_120);
+        }
+
+        fn unscalePxCeil(self: *const Self, phys: i32) i32 {
+            return unscalePxCeilVal(phys, self.scale_120);
+        }
+
+        fn ptrPxX(self: *const Self, sx: i32) i32 {
+            return fixedToPxVal(sx, self.scale_120);
+        }
+
+        fn ptrPxY(self: *const Self, sy: i32) i32 {
+            return fixedToPxVal(sy, self.scale_120);
+        }
+
+        fn scaledFontPx(self: *const Self, pt: f32) u16 {
+            return @intFromFloat(@max(4.0, @min(512.0, @round(pt * cfg.font_dpi / 72.0 * self.scaleFactor()))));
+        }
+
+        fn csdBtnW(self: *const Self) i32 {
+            return self.scalePx(36);
+        }
+
         fn headerHeight(self: *const Self) u32 {
             if (!self.csd_mode or self.is_fullscreen) return 0;
-            return @intCast(@max(30, self.cell_h + 8));
+            return @intCast(@max(self.scalePx(30), self.cell_h + self.scalePx(8)));
         }
 
         fn currentPadX(self: *const Self) u32 {
-            return if (self.ctx.alt_active) self.alt_pad_x else self.pad_x;
+            const raw: i32 = @intCast(if (self.ctx.alt_active) self.alt_pad_x else self.pad_x);
+            return @intCast(self.scalePx(raw));
         }
 
         fn currentPadY(self: *const Self) u32 {
-            return if (self.ctx.alt_active) self.alt_pad_y else self.pad_y;
+            const raw: i32 = @intCast(if (self.ctx.alt_active) self.alt_pad_y else self.pad_y);
+            return @intCast(self.scalePx(raw));
         }
 
         fn ptyPixels(self: *const Self, cols: u16, rows: u16) struct { w: u16, h: u16 } {
@@ -729,12 +900,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 @as(?*anyopaque, null),
             ));
             self.registry = reg;
+            self.ol = OutputListener{
+                .geometry = appOnOutputGeometry,
+                .mode = appOnOutputMode,
+                .done = appOnOutputDone,
+                .scale = appOnOutputScale,
+            };
             self.rl = AppRegistryListener{ .global = appOnGlobal, .global_remove = appOnGlobalRemove };
             _ = c.wl_proxy_add_listener(@ptrCast(reg), @ptrCast(&self.rl), @ptrCast(self));
             if (c.wl_display_roundtrip(self.display) < 0) return error.NotConfigured;
             if (self.name_compositor == 0) return error.NoCompositor;
             if (self.name_shm == 0) return error.NoShm;
             if (self.name_wm_base == 0) return error.NoWmBase;
+            self.scale_state.compositor_v = self.want_compositor_v;
 
             // Bind wanted globals.
             self.compositor = @ptrCast(c.wl_proxy_marshal_constructor(
@@ -793,6 +971,53 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 P.core.surface,
                 @as(?*anyopaque, null),
             ));
+            self.surl = SurfaceListener{
+                .enter = appOnSurfaceEnter,
+                .leave = appOnSurfaceLeave,
+                .preferred_buffer_scale = appOnSurfacePreferredBufferScale,
+                .preferred_buffer_transform = appOnSurfacePreferredBufferTransform,
+            };
+            _ = c.wl_proxy_add_listener(@ptrCast(self.surface), @ptrCast(&self.surl), @ptrCast(self));
+
+            if (self.name_viewporter != 0 and self.name_fractional_scale != 0) {
+                const vp_iface = &P.viewporter.manager_interface;
+                self.viewporter = @ptrCast(c.wl_proxy_marshal_constructor(
+                    @ptrCast(reg),
+                    P.core.REGISTRY_BIND,
+                    vp_iface,
+                    self.name_viewporter,
+                    vp_iface.name,
+                    P.viewporter.version,
+                    @as(?*anyopaque, null),
+                ));
+                const fs_iface = &P.fractional_scale.manager_interface;
+                self.fractional_scale_mgr = @ptrCast(c.wl_proxy_marshal_constructor(
+                    @ptrCast(reg),
+                    P.core.REGISTRY_BIND,
+                    fs_iface,
+                    self.name_fractional_scale,
+                    fs_iface.name,
+                    P.fractional_scale.version,
+                    @as(?*anyopaque, null),
+                ));
+                if (self.viewporter != null and self.fractional_scale_mgr != null and self.surface != null) {
+                    self.main_scaler.attach(self.viewporter, self.surface.?);
+                    self.fractional_scale = @ptrCast(c.wl_proxy_marshal_constructor(
+                        @ptrCast(self.fractional_scale_mgr),
+                        P.fractional_scale.MANAGER_GET_FRACTIONAL_SCALE,
+                        &P.fractional_scale.scale_interface,
+                        @as(?*anyopaque, null),
+                        self.surface.?,
+                    ));
+                    if (self.fractional_scale) |fs| {
+                        self.fscl = FractionalScaleListener{
+                            .preferred_scale = appOnFractionalPreferredScale,
+                        };
+                        _ = c.wl_proxy_add_listener(@ptrCast(fs), @ptrCast(&self.fscl), @ptrCast(self));
+                        self.scale_state.has_fractional_proto = (self.main_scaler.viewport != null);
+                    }
+                }
+            }
             const xs_iface = &P.xdg_surface.interface;
             const xs: ?*P.XdgSurface = @ptrCast(c.wl_proxy_marshal_constructor(
                 @ptrCast(wm_base),
@@ -880,10 +1105,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
             c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_TITLE, @as([*:0]const u8, "zinc"));
             c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_APP_ID, @as([*:0]const u8, "io.github.mvkweb.zinc"));
-            const min_w = @as(i32, 15) * self.cell_w + 2 * @as(i32, @intCast(self.currentPadX()));
-            const hh: i32 = @intCast(self.headerHeight());
-            const min_h = @as(i32, 3) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
-            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_MIN_SIZE, min_w, min_h);
+            self.updateMinSize();
             c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_COMMIT);
 
             // Roundtrip until the compositor sends the first configure.
@@ -1041,6 +1263,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 }
             }
 
+            self.syncScale();
             if (self.pending_resize) |p| {
                 self.pending_resize = null;
                 self.handleResize(p.w, p.h);
@@ -1051,9 +1274,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Default pixel size from font metrics until configure says otherwise.
             if (self.width == 0) {
                 const pad: i32 = @intCast(self.currentPadX());
-                self.width = @as(i32, self.ctx.grid.cols) * self.cell_w + 2 * pad;
-                self.height = @as(i32, self.ctx.grid.rows) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
+                const hh: i32 = @intCast(self.headerHeight());
+                const want_w = @as(i32, self.ctx.grid.cols) * self.cell_w + 2 * pad;
+                const want_h = @as(i32, self.ctx.grid.rows) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
+                self.logical_w = @max(1, self.unscalePxCeil(want_w));
+                self.logical_h = @max(1, self.unscalePxCeil(want_h));
+                self.width = self.scalePx(self.logical_w);
+                self.height = self.scalePx(self.logical_h);
             }
+            self.updateMinSize();
             try self.recreatePool();
 
             // Kitty cursor-advance math needs real cell pixels (defaults fit
@@ -1213,6 +1442,26 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (self.subcompositor) |sc| {
                 c.wl_proxy_marshal(@ptrCast(sc), P.core.SUBCOMPOSITOR_DESTROY);
                 c.wl_proxy_destroy(@ptrCast(sc));
+            }
+            self.main_scaler.deinit();
+            if (self.fractional_scale) |fs| {
+                c.wl_proxy_marshal(@ptrCast(fs), P.fractional_scale.SCALE_DESTROY);
+                c.wl_proxy_destroy(@ptrCast(fs));
+            }
+            if (self.fractional_scale_mgr) |fsm| {
+                c.wl_proxy_marshal(@ptrCast(fsm), P.fractional_scale.MANAGER_DESTROY);
+                c.wl_proxy_destroy(@ptrCast(fsm));
+            }
+            if (self.viewporter) |vp| {
+                c.wl_proxy_marshal(@ptrCast(vp), P.viewporter.DESTROY);
+                c.wl_proxy_destroy(@ptrCast(vp));
+            }
+            for (&self.scale_state.outputs) |*o| {
+                if (o.proxy) |op| {
+                    if (o.version >= 3) c.wl_proxy_marshal(@ptrCast(op), P.core.OUTPUT_RELEASE);
+                    c.wl_proxy_destroy(@ptrCast(op));
+                    o.* = .{};
+                }
             }
             if (self.surface) |s| c.wl_proxy_destroy(@ptrCast(s));
             if (self.wm_base) |w| c.wl_proxy_destroy(@ptrCast(w));
@@ -2300,53 +2549,55 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn drawCsdIcon(self: *Self, icon: CsdIcon, cx: i32, cy: i32, col: u32, W: u32, H: u32, dmg: *software.Damage) void {
+            const sc: i32 = self.intScale();
+            const scu: u32 = @intCast(sc);
             switch (icon) {
                 .close => {
-                    var i: i32 = -4;
-                    while (i <= 4) : (i += 1) {
+                    var i: i32 = -4 * sc;
+                    while (i <= 4 * sc) : (i += 1) {
                         const px1 = cx + i;
                         const py1 = cy + i;
                         const px2 = cx + i;
                         const py2 = cy - i;
-                        if (px1 >= 0 and py1 >= 0) software.fillRect(self.pool_pixels, W, H, @intCast(px1), @intCast(py1), 1, 1, col, dmg);
-                        if (px1 + 1 >= 0 and py1 >= 0) software.fillRect(self.pool_pixels, W, H, @intCast(px1 + 1), @intCast(py1), 1, 1, col, dmg);
-                        if (px2 >= 0 and py2 >= 0) software.fillRect(self.pool_pixels, W, H, @intCast(px2), @intCast(py2), 1, 1, col, dmg);
-                        if (px2 + 1 >= 0 and py2 >= 0) software.fillRect(self.pool_pixels, W, H, @intCast(px2 + 1), @intCast(py2), 1, 1, col, dmg);
+                        if (px1 >= 0 and py1 >= 0) software.fillRect(self.pool_pixels, W, H, @intCast(px1), @intCast(py1), scu, scu, col, dmg);
+                        if (px2 >= 0 and py2 >= 0) software.fillRect(self.pool_pixels, W, H, @intCast(px2), @intCast(py2), scu, scu, col, dmg);
                     }
                 },
                 .maximize => {
-                    const sx = cx - 5;
-                    const sy = cy - 5;
+                    const sx = cx - 5 * sc;
+                    const sy = cy - 5 * sc;
+                    const len: u32 = 10 * scu;
                     if (sx >= 0 and sy >= 0) {
-                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy), 10, 1, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy + 9), 10, 1, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy), 1, 10, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(sx + 9), @intCast(sy), 1, 10, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy), len, scu, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy + 9 * sc), len, scu, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy), scu, len, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(sx + 9 * sc), @intCast(sy), scu, len, col, dmg);
                     }
                 },
                 .restore => {
-                    const bx = cx - 3;
-                    const by = cy - 5;
+                    const bx = cx - 3 * sc;
+                    const by = cy - 5 * sc;
+                    const len: u32 = 8 * scu;
                     if (bx >= 0 and by >= 0) {
-                        software.fillRect(self.pool_pixels, W, H, @intCast(bx), @intCast(by), 8, 1, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(bx + 7), @intCast(by), 1, 8, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(bx), @intCast(by), 1, 3, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(bx + 5), @intCast(by + 7), 3, 1, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(bx), @intCast(by), len, scu, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(bx + 7 * sc), @intCast(by), scu, len, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(bx), @intCast(by), scu, 3 * scu, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(bx + 5 * sc), @intCast(by + 7 * sc), 3 * scu, scu, col, dmg);
                     }
-                    const fx = cx - 5;
-                    const fy = cy - 3;
+                    const fx = cx - 5 * sc;
+                    const fy = cy - 3 * sc;
                     if (fx >= 0 and fy >= 0) {
-                        software.fillRect(self.pool_pixels, W, H, @intCast(fx), @intCast(fy), 8, 1, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(fx), @intCast(fy + 7), 8, 1, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(fx), @intCast(fy), 1, 8, col, dmg);
-                        software.fillRect(self.pool_pixels, W, H, @intCast(fx + 7), @intCast(fy), 1, 8, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(fx), @intCast(fy), len, scu, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(fx), @intCast(fy + 7 * sc), len, scu, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(fx), @intCast(fy), scu, len, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(fx + 7 * sc), @intCast(fy), scu, len, col, dmg);
                     }
                 },
                 .minimize => {
-                    const sx = cx - 5;
+                    const sx = cx - 5 * sc;
                     const sy = cy;
                     if (sx >= 0 and sy >= 0) {
-                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy), 10, 2, col, dmg);
+                        software.fillRect(self.pool_pixels, W, H, @intCast(sx), @intCast(sy), 10 * scu, 2 * scu, col, dmg);
                     }
                 },
             }
@@ -2355,14 +2606,17 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn renderCsd(self: *Self, W: u32, H: u32, dmg: *software.Damage) void {
             const hh = self.headerHeight();
             if (hh == 0 or W == 0 or H == 0) return;
+            const sc: u32 = @intCast(self.intScale());
 
             // 1. Header background (surface dark tone)
             const bg_col: u32 = 0xFF14181B;
             software.fillRect(self.pool_pixels, W, H, 0, 0, W, hh, bg_col, dmg);
 
-            // 2. Bottom 1px divider
+            // 2. Bottom divider
             const divider_col: u32 = 0xFF252A2E;
-            software.fillRect(self.pool_pixels, W, H, 0, hh - 1, W, 1, divider_col, dmg);
+            if (hh > sc) {
+                software.fillRect(self.pool_pixels, W, H, 0, hh - sc, W, sc, divider_col, dmg);
+            }
 
             // 3. Window title text
             const title_slice: []const u8 = if (self.ctx.title_len > 0)
@@ -2372,17 +2626,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
             const cw = self.cell_w;
             const ch = self.cell_h;
+            const btn_w: u32 = @intCast(self.csdBtnW());
             if (cw > 0 and ch > 0) {
-                const btn_area: i32 = 108; // 3 buttons * 36px
-                const avail_w = @as(i32, @intCast(W)) - btn_area - 20;
+                const btn_area: i32 = @intCast(btn_w * 3);
+                const avail_w = @as(i32, @intCast(W)) - btn_area - self.scalePx(20);
+                const min_tx = self.scalePx(16);
                 if (avail_w > 0) {
                     const max_chars: usize = @intCast(@max(0, @divFloor(avail_w, cw)));
                     const show_title = if (title_slice.len > max_chars) title_slice[0..max_chars] else title_slice;
                     const tw = @as(i32, @intCast(show_title.len)) * cw;
                     var tx = @divFloor(@as(i32, @intCast(W)) - tw, 2);
-                    if (tx < 16) tx = 16;
+                    if (tx < min_tx) tx = min_tx;
                     if (tx + tw > @as(i32, @intCast(W)) - btn_area) {
-                        tx = @max(16, @as(i32, @intCast(W)) - btn_area - tw);
+                        tx = @max(min_tx, @as(i32, @intCast(W)) - btn_area - tw);
                     }
                     const ty = @max(0, @divFloor(@as(i32, @intCast(hh)) - ch, 2));
                     self.drawBarText(show_title, 0xFFA0A5AA, tx, @intCast(ty), cw, ch, W, H, dmg);
@@ -2390,8 +2646,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
 
             // 4. Window control buttons (Close, Maximize/Restore, Minimize)
-            const btn_w: u32 = 36;
-            const btn_h: u32 = hh - 1;
+            const btn_h: u32 = if (hh > sc) hh - sc else hh;
             const btn_cy: i32 = @as(i32, @intCast(hh / 2));
 
             // Close button (rightmost: W - 36 .. W)
@@ -2441,7 +2696,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const base = sb - off; // abs row of visible row 0
             const fg = 0xFF000000 | (self.selection_fg & 0xFFFFFF);
             const pill = self.themed(self.selection_bg & 0xFFFFFF, false);
-            const sc: i32 = @max(1, self.find_num_scale);
+            const sc: i32 = @max(1, self.find_num_scale) * self.intScale();
             const scu: u8 = @intCast(sc);
             const pad: i32 = sc;
             var k: usize = 0;
@@ -2630,7 +2885,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn csdSig(self: *const Self, W: u32) u64 {
             var h = std.hash.Wyhash.init(W);
             h.update(self.ctx.title[0..self.ctx.title_len]);
-            const k = [_]u32{ @backingInt(self.csd_hover), @intFromBool(self.is_maximized), self.headerHeight(), @intCast(self.cell_w), @intCast(self.cell_h) };
+            const k = [_]u32{ @backingInt(self.csd_hover), @intFromBool(self.is_maximized), self.headerHeight(), @intCast(self.cell_w), @intCast(self.cell_h), self.scale_120 };
             h.update(std.mem.asBytes(&k));
             return h.final() | 1;
         }
@@ -3125,7 +3380,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // cursor's visibility: no ghosts while hidden.
             if (show_cursor and self.trail_ms > 0 and self.flow.trail_n > 0) {
                 const tcol = self.themed(self.ctx.cursor_color, false);
-                const tt: u32 = @intCast(@max(1, @as(i32, @intFromFloat(@ceil(self.cursor_thick_px)))));
+                const tt: u32 = @intCast(@max(1, @as(i32, @intFromFloat(@ceil(self.cursor_thick_px * self.scaleFactor())))));
                 var ti: usize = 0;
                 while (ti < self.flow.trail_n) : (ti += 1) {
                     const te = self.flow.trail[ti];
@@ -3153,7 +3408,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const cur = self.themed(self.ctx.cursor_color, false);
                 const cwu: i32 = cw;
                 const chu: i32 = ch;
-                const t: i32 = @max(1, @as(i32, @intFromFloat(@ceil(self.cursor_thick_px))));
+                const t: i32 = @max(1, @as(i32, @intFromFloat(@ceil(self.cursor_thick_px * self.scaleFactor()))));
                 const tgtx: i32 = @as(i32, self.ctx.cursor_col) * cw;
                 const sdx: i32 = @min(cw, @as(i32, @intFromFloat(@round(@abs(@as(f32, @floatFromInt(tgtx - gp.x)) / 2.0)))));
                 const sx0: i32 = if (tgtx < gp.x) -sdx else 0;
@@ -3257,8 +3512,12 @@ pub fn App(comptime cfg: config_mod.Config) type {
         var prof_frames: u32 = 0;
         var prof_last_sec: i64 = 0;
 
-        fn handleResize(self: *Self, w: i32, h: i32) void {
-            if (w <= 0 or h <= 0) return;
+        fn handleResize(self: *Self, logical_w: i32, logical_h: i32) void {
+            if (logical_w <= 0 or logical_h <= 0) return;
+            self.logical_w = logical_w;
+            self.logical_h = logical_h;
+            const w = self.scalePx(logical_w);
+            const h = self.scalePx(logical_h);
             if (w == self.width and h == self.height) return;
             self.width = w;
             self.height = h;
@@ -3511,13 +3770,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
             return if (self.linear_blending) &self.gamma_cache else null;
         }
 
-        fn setFontSize(self: *Self, new_pt: f32) void {
-            if (self.width <= 0 or self.height <= 0) return;
-            const clamped_pt = @max(cfg.font_min_size, @min(cfg.font_max_size, new_pt));
-            const px: u16 = @intFromFloat(@max(4.0, @min(256.0, @round(clamped_pt * cfg.font_dpi / 72.0))));
-            self.ft_face.setPixelSize(px) catch return;
+        fn updateMinSize(self: *Self) void {
+            const tl = self.toplevel orelse return;
+            const min_phys_w = @as(i32, 15) * self.cell_w + 2 * @as(i32, @intCast(self.currentPadX()));
+            const hh: i32 = @intCast(self.headerHeight());
+            const min_phys_h = @as(i32, 3) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
+            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_MIN_SIZE, self.unscalePxCeil(min_phys_w), self.unscalePxCeil(min_phys_h));
+        }
 
-            self.font_size_pt = clamped_pt;
+        fn reloadFontMetrics(self: *Self, pt: f32) bool {
+            const px = self.scaledFontPx(pt);
+            self.ft_face.setPixelSize(px) catch return false;
+
+            self.font_size_pt = pt;
             self.cell_w = self.ft_face.cell_w;
             self.cell_h = self.ft_face.cell_h;
             // Kitty cursor-advance math needs real cell pixels.
@@ -3528,8 +3793,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.atlas.clear();
             self.color_atlas.clear();
             self.glyphs.clearRetainingCapacity();
+            self.keycap_baked = @splat(null);
+            self.atlas_dirty = true;
+            self.color_atlas_dirty = true;
             self.atlas_gen +%= 1;
+            return true;
+        }
 
+        fn recomputeGrid(self: *Self) void {
+            if (self.width <= 0 or self.height <= 0) return;
             const pad_x = self.currentPadX();
             const pad_y = self.currentPadY();
             const hh: i32 = @intCast(self.headerHeight());
@@ -3541,9 +3813,49 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const pty_px = self.ptyPixels(cols, rows);
                 pty_mod.resizePty(self.pty_fd, cols, rows, pty_px.w, pty_px.h);
             }
+            self.updateMinSize();
+            self.csd_sig = 0;
             self.ctx.grid.markAllDirty();
             self.clearHover();
             self.needs_render = true;
+        }
+
+        fn syncScale(self: *Self) void {
+            const new_s = self.scale_state.effectiveScale120();
+            if (new_s == self.scale_120) return;
+            self.scale_state.last_scale_120 = new_s;
+            self.scale_120 = new_s;
+            _ = self.reloadFontMetrics(self.font_size_pt);
+            if (self.logical_w > 0 and self.logical_h > 0) {
+                self.width = self.scalePx(self.logical_w);
+                self.height = self.scalePx(self.logical_h);
+                self.recomputeGrid();
+            } else {
+                self.updateMinSize();
+            }
+            self.needs_render = true;
+        }
+
+        fn syncSubsurfaceScale(self: *Self, sub_surf: ?*P.Surface, scaler: *P.SurfaceScaler) void {
+            const ss = sub_surf orelse return;
+            if (self.scale_state.usingFractional()) {
+                scaler.attach(self.viewporter, ss);
+            }
+            scaler.apply(
+                ss,
+                self.want_compositor_v,
+                self.scale_state.usingFractional(),
+                self.intScale(),
+                self.logical_w,
+                self.logical_h,
+            );
+        }
+
+        fn setFontSize(self: *Self, new_pt: f32) void {
+            if (self.width <= 0 or self.height <= 0) return;
+            const clamped_pt = @max(cfg.font_min_size, @min(cfg.font_max_size, new_pt));
+            if (!self.reloadFontMetrics(clamped_pt)) return;
+            self.recomputeGrid();
         }
 
         fn present(self: *Self) void {
@@ -3703,6 +4015,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const indium_settled = if (cfg.indium) self.ctx.indium.settled() and !self.ctx.indium.anyTicking() and self.menu.settled() else true;
             if (cfg.indium and self.dmabuf_sub.active) {
                 const offsets = self.cellOffsets();
+                self.syncSubsurfaceScale(self.dmabuf_sub.sub_surface, &self.dmabuf_sub.scaler);
                 self.dmabuf_sub.resize(self.width, self.height, self.resize_settle_ms > 0);
                 self.dmabuf_sub.render(
                     self.ctx.indium.layers.items,
@@ -3726,6 +4039,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 );
             } else if (cfg.indium and self.egl_sub.active) {
                 const offsets = self.cellOffsets();
+                self.syncSubsurfaceScale(self.egl_sub.sub_surface, &self.egl_sub.scaler);
                 self.egl_sub.resize(self.width, self.height, self.resize_settle_ms > 0);
                 self.egl_sub.render(
                     self.ctx.indium.layers.items,
@@ -3752,6 +4066,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (dmg.empty and self.resize_settle_ms == 0 and self.flow.settled() and indium_settled) {
                 self.needs_render = false;
                 return;
+            }
+            if (self.surface) |s| {
+                self.main_scaler.apply(
+                    s,
+                    self.want_compositor_v,
+                    self.scale_state.usingFractional(),
+                    self.intScale(),
+                    self.logical_w,
+                    self.logical_h,
+                );
             }
             if (!dmg.empty or self.resize_settle_ms > 0 or !self.flow.settled() or !self.indiumGpuActive()) {
                 c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_ATTACH, self.buffer, @as(i32, 0), @as(i32, 0));
@@ -4031,10 +4355,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             col = @min(col, @as(i32, self.ctx.grid.cols));
             return .{
-                px + col * self.cell_w,
-                hh + py + @as(i32, self.ctx.cursor_row) * self.cell_h,
-                self.cell_w,
-                self.cell_h,
+                self.unscalePx(px + col * self.cell_w),
+                self.unscalePx(hh + py + @as(i32, self.ctx.cursor_row) * self.cell_h),
+                @max(1, self.unscalePx(self.cell_w)),
+                @max(1, self.unscalePx(self.cell_h)),
             };
         }
 
@@ -5399,8 +5723,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// wl_fixed 24.8 surface pixels -> clamped grid cell.
         fn ptrCell(self: *Self, sx: i32, sy: i32) struct { col: u16, row: u16 } {
             const offsets = self.cellOffsets();
-            const px: i64 = @divFloor(@as(i64, sx), 256) - @as(i64, offsets.x);
-            const py: i64 = @divFloor(@as(i64, sy), 256) - @as(i64, offsets.y);
+            const px: i64 = @as(i64, self.ptrPxX(sx)) - @as(i64, offsets.x);
+            const py: i64 = @as(i64, self.ptrPxY(sy)) - @as(i64, offsets.y);
             const cols = self.ctx.grid.cols;
             const rows = self.ctx.grid.rows;
             if (self.cell_w <= 0 or self.cell_h <= 0 or cols == 0 or rows == 0) return .{ .col = 0, .row = 0 };
@@ -5814,7 +6138,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn currentShape(self: *Self) u32 {
-            if (self.csd_mode and @divFloor(self.ptr_sy, 256) < self.headerHeight()) {
+            if (self.csd_mode and self.ptrPxY(self.ptr_sy) < self.headerHeight()) {
                 return P.cursor_shape.SHAPE_DEFAULT;
             }
             const mods = self.currentMods();
@@ -5916,11 +6240,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ptr_sy = sy;
 
             if (self.csd_mode) {
-                const py: i32 = @divFloor(sy, 256);
+                const py: i32 = self.ptrPxY(sy);
                 const hh: i32 = @intCast(self.headerHeight());
                 if (py < hh) {
-                    const px: i32 = @divFloor(sx, 256);
-                    const btn_w: i32 = 36;
+                    const px: i32 = self.ptrPxX(sx);
+                    const btn_w: i32 = self.csdBtnW();
                     var new_hover: CsdHover = .none;
                     if (px >= self.width - btn_w) {
                         new_hover = .close;
@@ -5944,8 +6268,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const mods = self.currentMods();
             if (cfg.indium and self.menu.open) {
                 self.menu.cell_w = self.cell_w;
-                const bx: i32 = @divFloor(sx, 256);
-                const by: i32 = @divFloor(sy, 256);
+                const bx: i32 = self.ptrPxX(sx);
+                const by: i32 = self.ptrPxY(sy);
                 self.handleMenuAction(self.menu.onPointerMove(bx, by, self.width, self.height));
                 return;
             }
@@ -5956,8 +6280,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         self.refreshCursor();
                     }
                 } else {
-                    const bx: i32 = @divFloor(sx, 256);
-                    const by: i32 = @divFloor(sy, 256);
+                    const bx: i32 = self.ptrPxX(sx);
+                    const by: i32 = self.ptrPxY(sy);
                     if (self.indiumHitTest(bx, by)) |hit| {
                         self.clearHover();
                         if (self.indium_hover_id != hit.id) {
@@ -5985,8 +6309,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Scrollbar hover tracks the strip (grab cursor) while the bar
             // is latched or fading; a faded strip keeps the text beam.
             if (cfg.scrollbar) {
-                const bx: i32 = @divFloor(sx, 256);
-                const by: i32 = @divFloor(sy, 256);
+                const bx: i32 = self.ptrPxX(sx);
+                const by: i32 = self.ptrPxY(sy);
                 const over = (self.sb_show or self.sb_alpha > 0) and scrollbar_mod.hitTest(self.sbGeom(), bx, by);
                 if (over != self.sb_hover) {
                     self.sb_hover = over;
@@ -6038,7 +6362,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // already returned above; a mid-drag mode grab strands
             // nothing — the release handler always clears the capture).
             if (cfg.scrollbar and self.sb_dragging and self.ctx.mouse_mode == .off) {
-                const by: i32 = @divFloor(sy, 256);
+                const by: i32 = self.ptrPxY(sy);
                 const bg = self.sbGeom();
                 self.ctx.grid.view_offset = scrollbar_mod.offsetAt(bg, self.ctx.grid.sb_len, by);
                 self.clearHover();
@@ -6059,13 +6383,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (!cfg.mouse) return;
 
             if (self.csd_mode) {
-                const py: i32 = @divFloor(self.ptr_sy, 256);
+                const py: i32 = self.ptrPxY(self.ptr_sy);
                 const hh: i32 = @intCast(self.headerHeight());
                 if (py < hh) {
                     if (button == 0x110) { // BTN_LEFT
                         if (state == 1) { // Press
-                            const px: i32 = @divFloor(self.ptr_sx, 256);
-                            const btn_w: i32 = 36;
+                            const px: i32 = self.ptrPxX(self.ptr_sx);
+                            const btn_w: i32 = self.csdBtnW();
                             if (px >= self.width - btn_w) {
                                 self.running = false;
                                 return;
@@ -6128,15 +6452,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (cfg.indium and self.menu.open) {
                 self.menu.cell_w = self.cell_w;
                 if (button == 0x110) {
-                    const bx: i32 = @divFloor(self.ptr_sx, 256);
-                    const by: i32 = @divFloor(self.ptr_sy, 256);
+                    const bx: i32 = self.ptrPxX(self.ptr_sx);
+                    const by: i32 = self.ptrPxY(self.ptr_sy);
                     self.handleMenuAction(self.menu.onPointerButton(self.gpa, bx, by, state == 1, self.width, self.height));
                 }
                 return;
             }
             if (cfg.indium and self.ctx.indium.layers.items.len > 0) {
-                const bx: i32 = @divFloor(self.ptr_sx, 256);
-                const by: i32 = @divFloor(self.ptr_sy, 256);
+                const bx: i32 = self.ptrPxX(self.ptr_sx);
+                const by: i32 = self.ptrPxY(self.ptr_sy);
                 const btn: u8 = switch (button) {
                     0x110 => 1,
                     0x111 => 2,
@@ -6203,8 +6527,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     // Only while latched or fading: a fully faded bar is
                     // padding, and clicks there must select as usual.
                     if (state == 1 and cfg.scrollbar and (self.sb_show or self.sb_alpha > 0) and self.ctx.mouse_mode == .off and !self.ctx.alt_active) {
-                        const bx: i32 = @divFloor(self.ptr_sx, 256);
-                        const by: i32 = @divFloor(self.ptr_sy, 256);
+                        const bx: i32 = self.ptrPxX(self.ptr_sx);
+                        const by: i32 = self.ptrPxY(self.ptr_sy);
                         const bg = self.sbGeom();
                         if (scrollbar_mod.hitTest(bg, bx, by)) {
                             self.sb_dragging = true;
@@ -6319,15 +6643,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (self.axis_has_v120) return;
             const mods = self.currentMods();
             if (cfg.indium and self.menu.open) {
-                const bx: i32 = @divFloor(self.ptr_sx, 256);
-                const by: i32 = @divFloor(self.ptr_sy, 256);
-                const delta_px: i32 = if (value > 0) 36 else if (value < 0) -36 else 0;
+                const bx: i32 = self.ptrPxX(self.ptr_sx);
+                const by: i32 = self.ptrPxY(self.ptr_sy);
+                const step_px: i32 = self.scalePx(36);
+                const delta_px: i32 = if (value > 0) step_px else if (value < 0) -step_px else 0;
                 self.handleMenuAction(self.menu.onScroll(delta_px, bx, by, self.width, self.height));
                 return;
             }
             if (cfg.indium and self.ctx.indium.layers.items.len > 0) {
-                const bx: i32 = @divFloor(self.ptr_sx, 256);
-                const by: i32 = @divFloor(self.ptr_sy, 256);
+                const bx: i32 = self.ptrPxX(self.ptr_sx);
+                const by: i32 = self.ptrPxY(self.ptr_sy);
                 if (self.indiumHitTest(bx, by)) |hit| {
                     var wbuf: [64]u8 = undefined;
                     const dir: i32 = if (value > 0) 1 else -1;
@@ -6410,15 +6735,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.axis_has_v120 = true;
             const mods = self.currentMods();
             if (cfg.indium and self.menu.open) {
-                const bx: i32 = @divFloor(self.ptr_sx, 256);
-                const by: i32 = @divFloor(self.ptr_sy, 256);
-                const delta_px: i32 = @divTrunc(value120 * 36, 120);
+                const bx: i32 = self.ptrPxX(self.ptr_sx);
+                const by: i32 = self.ptrPxY(self.ptr_sy);
+                const delta_px: i32 = @divTrunc(value120 * self.scalePx(36), 120);
                 self.handleMenuAction(self.menu.onScroll(delta_px, bx, by, self.width, self.height));
                 return;
             }
             if (cfg.indium and self.ctx.indium.layers.items.len > 0) {
-                const bx: i32 = @divFloor(self.ptr_sx, 256);
-                const by: i32 = @divFloor(self.ptr_sy, 256);
+                const bx: i32 = self.ptrPxX(self.ptr_sx);
+                const by: i32 = self.ptrPxY(self.ptr_sy);
                 if (self.indiumHitTest(bx, by)) |hit| {
                     const step_i: u32 = @max(1, self.wheel_step);
                     const rows_i = scrollbar_mod.consume120(&self.axis_accum, value120, step_i);
@@ -6475,13 +6800,31 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         // -- protocol event handlers (nested: full access to Self) ---------
 
+        fn bindOutput(self: *Self, reg: *WlRegistry, name: u32, version: u32) void {
+            const v: u32 = @min(version, 2);
+            const out: ?*P.Output = @ptrCast(c.wl_proxy_marshal_constructor(
+                @ptrCast(reg),
+                P.core.REGISTRY_BIND,
+                P.core.output,
+                name,
+                P.core.output.*.name,
+                v,
+                @as(?*anyopaque, null),
+            ));
+            const op = out orelse return;
+            if (!self.scale_state.addOutput(name, op, v)) {
+                c.wl_proxy_destroy(@ptrCast(op));
+                return;
+            }
+            _ = c.wl_proxy_add_listener(@ptrCast(op), @ptrCast(&self.ol), @ptrCast(self));
+        }
+
         fn appOnGlobal(data: ?*anyopaque, reg: ?*WlRegistry, name: u32, iface: [*:0]const u8, version: u32) callconv(.c) void {
-            _ = reg;
             const self: *Self = @ptrCast(@alignCast(data));
             const iname = std.mem.span(iface);
             if (std.mem.eql(u8, iname, "wl_compositor")) {
                 self.name_compositor = name;
-                self.want_compositor_v = version;
+                self.want_compositor_v = @min(version, 6);
             } else if (std.mem.eql(u8, iname, "wl_shm")) {
                 self.name_shm = name;
                 self.want_shm_v = version;
@@ -6509,13 +6852,110 @@ pub fn App(comptime cfg: config_mod.Config) type {
             } else if (std.mem.eql(u8, iname, "zwp_linux_dmabuf_v1")) {
                 self.name_dmabuf = name;
                 self.want_dmabuf_v = @min(version, 4);
+            } else if (std.mem.eql(u8, iname, "wp_viewporter")) {
+                self.name_viewporter = name;
+            } else if (std.mem.eql(u8, iname, "wp_fractional_scale_manager_v1")) {
+                self.name_fractional_scale = name;
+            } else if (std.mem.eql(u8, iname, "wl_output")) {
+                if (reg) |r| self.bindOutput(r, name, version);
             }
         }
 
         fn appOnGlobalRemove(data: ?*anyopaque, reg: ?*WlRegistry, name: u32) callconv(.c) void {
-            _ = data;
             _ = reg;
-            _ = name;
+            const self: *Self = @ptrCast(@alignCast(data));
+            if (self.scale_state.removeOutput(name)) |o| {
+                if (o.proxy) |op| {
+                    if (o.version >= 3) c.wl_proxy_marshal(@ptrCast(op), P.core.OUTPUT_RELEASE);
+                    c.wl_proxy_destroy(@ptrCast(op));
+                }
+                self.syncScale();
+            }
+        }
+
+        fn appOnSurfaceEnter(data: ?*anyopaque, surf: ?*P.Surface, output: ?*P.Output) callconv(.c) void {
+            _ = surf;
+            const self: *Self = @ptrCast(@alignCast(data));
+            if (self.scale_state.setSurfacePresence(output, true)) {
+                self.syncScale();
+            }
+        }
+
+        fn appOnSurfaceLeave(data: ?*anyopaque, surf: ?*P.Surface, output: ?*P.Output) callconv(.c) void {
+            _ = surf;
+            const self: *Self = @ptrCast(@alignCast(data));
+            if (self.scale_state.setSurfacePresence(output, false)) {
+                self.syncScale();
+            }
+        }
+
+        fn appOnSurfacePreferredBufferScale(data: ?*anyopaque, surf: ?*P.Surface, factor: i32) callconv(.c) void {
+            _ = surf;
+            const self: *Self = @ptrCast(@alignCast(data));
+            if (factor > 0) {
+                self.scale_state.preferred_buffer_scale = factor;
+                self.syncScale();
+            }
+        }
+
+        fn appOnSurfacePreferredBufferTransform(data: ?*anyopaque, surf: ?*P.Surface, transform: u32) callconv(.c) void {
+            _ = data;
+            _ = surf;
+            _ = transform;
+        }
+
+        fn appOnOutputGeometry(
+            data: ?*anyopaque,
+            output: ?*P.Output,
+            x: i32,
+            y: i32,
+            phys_w: i32,
+            phys_h: i32,
+            subpixel: i32,
+            make: ?[*:0]const u8,
+            model: ?[*:0]const u8,
+            transform: i32,
+        ) callconv(.c) void {
+            _ = data;
+            _ = output;
+            _ = x;
+            _ = y;
+            _ = phys_w;
+            _ = phys_h;
+            _ = subpixel;
+            _ = make;
+            _ = model;
+            _ = transform;
+        }
+
+        fn appOnOutputMode(data: ?*anyopaque, output: ?*P.Output, flags: u32, w: i32, h: i32, refresh: i32) callconv(.c) void {
+            _ = data;
+            _ = output;
+            _ = flags;
+            _ = w;
+            _ = h;
+            _ = refresh;
+        }
+
+        fn appOnOutputDone(data: ?*anyopaque, output: ?*P.Output) callconv(.c) void {
+            _ = output;
+            const self: *Self = @ptrCast(@alignCast(data));
+            self.syncScale();
+        }
+
+        fn appOnOutputScale(data: ?*anyopaque, output: ?*P.Output, factor: i32) callconv(.c) void {
+            const self: *Self = @ptrCast(@alignCast(data));
+            self.scale_state.setOutputScale(output, factor);
+            self.syncScale();
+        }
+
+        fn appOnFractionalPreferredScale(data: ?*anyopaque, fs: ?*P.FractionalScale, scale: u32) callconv(.c) void {
+            _ = fs;
+            const self: *Self = @ptrCast(@alignCast(data));
+            if (scale > 0) {
+                self.scale_state.fractional_120 = scale;
+                self.syncScale();
+            }
         }
 
         fn appOnPing(data: ?*anyopaque, wm: ?*P.WmBase, serial: u32) callconv(.c) void {
@@ -6541,8 +6981,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     self.csd_mode = want_csd;
                     self.csd_sig = 0;
                     if (self.configured) {
-                        self.handleResize(self.width, self.height);
-                        self.needs_render = true;
+                        self.recomputeGrid();
                     }
                 }
             }
@@ -6578,7 +7017,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const drag_ended = self.is_resizing and !is_resizing;
             self.is_resizing = is_resizing;
 
-            if (w > 0 and h > 0 and (w != self.width or h != self.height)) {
+            if (w > 0 and h > 0 and (w != self.logical_w or h != self.logical_h)) {
                 self.pending_resize = .{ .w = w, .h = h };
                 self.needs_render = true;
             } else if (drag_ended) {
@@ -6922,6 +7361,24 @@ const TextInputListener = extern struct {
 const ToplevelDecorationListener = extern struct {
     configure: ?*const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
 };
+
+const SurfaceListener = extern struct {
+    enter: ?*const fn (?*anyopaque, ?*P.Surface, ?*P.Output) callconv(.c) void,
+    leave: ?*const fn (?*anyopaque, ?*P.Surface, ?*P.Output) callconv(.c) void,
+    preferred_buffer_scale: ?*const fn (?*anyopaque, ?*P.Surface, i32) callconv(.c) void,
+    preferred_buffer_transform: ?*const fn (?*anyopaque, ?*P.Surface, u32) callconv(.c) void,
+};
+
+const OutputListener = extern struct {
+    geometry: ?*const fn (?*anyopaque, ?*P.Output, i32, i32, i32, i32, i32, ?[*:0]const u8, ?[*:0]const u8, i32) callconv(.c) void,
+    mode: ?*const fn (?*anyopaque, ?*P.Output, u32, i32, i32, i32) callconv(.c) void,
+    done: ?*const fn (?*anyopaque, ?*P.Output) callconv(.c) void,
+    scale: ?*const fn (?*anyopaque, ?*P.Output, i32) callconv(.c) void,
+};
+
+const FractionalScaleListener = extern struct {
+    preferred_scale: ?*const fn (?*anyopaque, ?*P.FractionalScale, u32) callconv(.c) void,
+};
 test "shm buffer resize" {
     var b = ShmBuffer{};
     try b.resize(std.testing.allocator, 16, 16);
@@ -7031,4 +7488,43 @@ test "delayed render coalesces burst within upper bound" {
     try std.testing.expectEqual(@as(?i64, DelayedRender.lower_ns), dr.onPtyData(t0 + 20_000_000));
     dr.onTimer();
     try std.testing.expect(!dr.delayed);
+}
+
+test "output scale precedence and logical/physical conversion" {
+    var st = ScaleState{};
+    try std.testing.expectEqual(@as(u32, 120), st.effectiveScale120());
+
+    // Output fallback before map uses the first known output's scale.
+    const out1: *P.Output = @ptrFromInt(0x1000);
+    const out2: *P.Output = @ptrFromInt(0x2000);
+    try std.testing.expect(st.addOutput(1, out1, 2));
+    try std.testing.expect(st.addOutput(2, out2, 2));
+    st.setOutputScale(out1, 2);
+    st.setOutputScale(out2, 1);
+    try std.testing.expectEqual(@as(u32, 240), st.effectiveScale120());
+
+    // Entering a 1x output overrides, entering a 2x output switches to 2x,
+    // leaving 2x reverts to the remaining 1x output.
+    try std.testing.expect(st.setSurfacePresence(out2, true));
+    try std.testing.expectEqual(@as(u32, 120), st.effectiveScale120());
+    try std.testing.expect(st.setSurfacePresence(out1, true));
+    try std.testing.expectEqual(@as(u32, 240), st.effectiveScale120());
+    try std.testing.expect(st.setSurfacePresence(out1, false));
+    try std.testing.expectEqual(@as(u32, 120), st.effectiveScale120());
+
+    // wl_surface.preferred_buffer_scale takes precedence over wl_output.
+    st.preferred_buffer_scale = 2;
+    try std.testing.expectEqual(@as(u32, 240), st.effectiveScale120());
+
+    // wp_fractional_scale_v1 takes precedence over preferred_buffer_scale.
+    st.has_fractional_proto = true;
+    st.fractional_120 = 180; // 1.5x
+    try std.testing.expectEqual(@as(u32, 180), st.effectiveScale120());
+
+    // Logical <-> physical pixel helpers.
+    try std.testing.expectEqual(@as(i32, 3840), scalePxVal(1920, 240));
+    try std.testing.expectEqual(@as(i32, 2160), scalePxVal(1080, 240));
+    try std.testing.expectEqual(@as(i32, 1500), scalePxVal(1000, 180));
+    try std.testing.expectEqual(@as(i32, 1920), unscalePxCeilVal(3840, 240));
+    try std.testing.expectEqual(@as(i32, 100), fixedToPxVal(50 * 256, 240));
 }
