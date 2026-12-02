@@ -17,7 +17,6 @@ pub const MouseMode = enum {
     normal,
     button_event,
     any_event,
-    sgr,
 };
 
 /// X10 compatibility mode (DECSET 9) has no release report. Normal tracking
@@ -25,7 +24,7 @@ pub const MouseMode = enum {
 pub fn reportsRelease(mode: MouseMode) bool {
     return switch (mode) {
         .off, .x10 => false,
-        .normal, .button_event, .any_event, .sgr => true,
+        .normal, .button_event, .any_event => true,
     };
 }
 

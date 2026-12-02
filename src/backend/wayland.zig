@@ -17,6 +17,8 @@ pub const BackendError = error{
 
 /// Painted cursor rect in surface pixels (glide-interpolated + stretch).
 const CurRect = struct { x: i32, y: i32, w: i32, h: i32 };
+/// Last cell + button mask reported to an app on pointer motion (cell dedup).
+const MouseCell = struct { col: u16, row: u16, buttons: u8 };
 
 // inotify mask: in-place writes and editor atomic-rename swaps.
 const IN_MODIFY: u32 = 0x00000002;
@@ -543,6 +545,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         click_count: u8 = 0,
         /// Buttons currently held (bit per evdev button) for app drag-motion.
         mouse_buttons: u8 = 0,
+        last_mouse_cell: ?MouseCell = null,
         ptr_inside: bool = false,
         /// Last pointer surface position (wl_fixed 24.8); button events
         /// carry no coordinates, so press handling uses these.
@@ -2666,13 +2669,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// through the parking slots — see surface.zig.
         fn enterTab(self: *Self, new_idx: usize, park_old: bool) void {
             const win_focused = self.ctx.focused;
+            self.mouse_axis_pending = 0;
             if (park_old) {
                 const old_s = self.activeSurface();
+                const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+                self.releaseAllMouseButtons(cc.col, cc.row);
                 old_s.ctx.cwd_cb = null;
                 old_s.ctx.cwd_cb_user = null;
                 self.ctx.setFocus(false);
                 self.swapUi(old_s);
             } else {
+                self.mouse_buttons = 0;
+                self.last_mouse_cell = null;
                 self.discardActiveUi();
             }
             self.tabs.active = new_idx;
@@ -5050,8 +5058,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             }
                             if (is_active) {
                                 if (s.ctx.mouse_mode != prev_mouse_mode) {
-                                    if (s.ctx.mouse_mode != .off and cfg.selection and self.sel.active) {
-                                        self.sel.clear();
+                                    if (s.ctx.mouse_mode == .off) {
+                                        self.mouse_buttons = 0;
+                                        self.last_mouse_cell = null;
+                                        self.mouse_axis_pending = 0;
+                                    } else {
+                                        self.last_mouse_cell = null;
+                                        if (cfg.selection and self.sel.active) {
+                                            self.sel.clear();
+                                        }
                                     }
                                     self.refreshCursor();
                                 }
@@ -5500,6 +5515,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         fn openMenuUi(self: *Self) void {
             if (!cfg.indium) return;
+            if (cfg.mouse) {
+                const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+                self.releaseAllMouseButtons(cc.col, cc.row);
+                self.mouse_axis_pending = 0;
+            }
             self.menu.openMenu(context_mod.nowMs());
             self.menu.cell_w = self.cell_w;
             self.menu.syncTheme(self.ctx.bg, self.ctx.fg, &self.ctx.palette);
@@ -7083,6 +7103,25 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.sendToPty(seq);
         }
 
+        /// Clear held mouse button tracking and emit SGR/normal release reports
+        /// for any pressed buttons when active mode supports release reporting.
+        fn releaseAllMouseButtons(self: *Self, col: u16, row: u16) void {
+            if (self.ctx.mouse_mode != .off and self.mouse_buttons != 0 and mouse_mod.reportsRelease(self.ctx.mouse_mode)) {
+                const btns = [_]struct { bit: u8, code: u8 }{
+                    .{ .bit = 1, .code = 0 },
+                    .{ .bit = 4, .code = 1 },
+                    .{ .bit = 2, .code = 2 },
+                };
+                for (btns) |b| {
+                    if (self.mouse_buttons & b.bit != 0) {
+                        self.reportMouse(b.code, false, false, col, row);
+                    }
+                }
+            }
+            self.mouse_buttons = 0;
+            self.last_mouse_cell = null;
+        }
+
         fn appOnPointerLeave(data: ?*anyopaque, pointer: ?*P.Pointer, serial: u32, surface: ?*P.Surface) callconv(.c) void {
             _ = pointer;
             _ = serial;
@@ -7106,19 +7145,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.sel_drag = false;
             self.mouse_axis_pending = 0;
             // Mouse-aware apps need button-up on surface leave (except in
-            // X10 compatibility mode, which has no release report). Send the
-            // original button code so tcell v3 can clear its held-button
-            // state; a bare Cb=3 release leaves the button stuck down.
-            if (self.ctx.mouse_mode != .off and self.mouse_buttons != 0 and mouse_mod.reportsRelease(self.ctx.mouse_mode)) {
+            // X10 compatibility mode, which has no release report).
+            if (self.mouse_buttons != 0) {
                 const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
-                var held = self.mouse_buttons;
-                while (held != 0) {
-                    const code: u8 = if (held & 1 != 0) 0 else if (held & 2 != 0) 2 else 1;
-                    held &= held - 1;
-                    self.reportMouse(code, false, false, cc.col, cc.row);
-                }
+                self.releaseAllMouseButtons(cc.col, cc.row);
+            } else {
+                self.last_mouse_cell = null;
             }
-            self.mouse_buttons = 0;
             self.clearHover();
             if (cfg.indium) {
                 if (self.indium_hover_id) |hid| {
@@ -7265,24 +7298,29 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const want = switch (self.ctx.mouse_mode) {
                     // X10 compatibility (9) and normal tracking (1000) are
                     // press/release-only; drag/any-event modes report motion.
-                    .x10, .normal, .off, .sgr => false,
+                    .x10, .normal, .off => false,
                     .button_event => self.mouse_buttons != 0,
                     .any_event => true,
                 };
                 if (want) {
                     const cc = self.ptrCell(sx, sy);
-                    var code: u8 = 3;
-                    if (self.mouse_buttons & 1 != 0) {
-                        code = 0;
-                    } else if (self.mouse_buttons & 4 != 0) {
-                        code = 1;
-                    } else if (self.mouse_buttons & 2 != 0) {
-                        code = 2;
+                    const prev = self.last_mouse_cell;
+                    if (prev == null or prev.?.col != cc.col or prev.?.row != cc.row or prev.?.buttons != self.mouse_buttons) {
+                        self.last_mouse_cell = .{ .col = cc.col, .row = cc.row, .buttons = self.mouse_buttons };
+                        var code: u8 = 3;
+                        if (self.mouse_buttons & 1 != 0) {
+                            code = 0;
+                        } else if (self.mouse_buttons & 4 != 0) {
+                            code = 1;
+                        } else if (self.mouse_buttons & 2 != 0) {
+                            code = 2;
+                        }
+                        self.reportMouse(code, true, true, cc.col, cc.row);
                     }
-                    self.reportMouse(code, true, true, cc.col, cc.row);
                 }
                 return;
             }
+            self.last_mouse_cell = null;
             if (self.sel_drag) {
                 const cc = self.ptrCell(sx, sy);
                 // Ride the painted viewport: during a glide the live
@@ -7472,40 +7510,45 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // transition otherwise strands sel_drag, and every later wheel
             // then flings the selection to the viewport edge.
             if (button == 0x110 and state == 0) self.sel_drag = false;
+            const mouse_btn: ?struct { bit: u8, code: u8 } = switch (button) {
+                0x110 => .{ .bit = 1, .code = 0 },
+                0x112 => .{ .bit = 4, .code = 1 },
+                0x111 => .{ .bit = 2, .code = 2 },
+                else => null,
+            };
+            // Always match a release to an app-owned press even if Shift/Alt
+            // changed mid-drag or mouse mode disabled before release.
+            if (state == 0) {
+                if (mouse_btn) |mb| {
+                    if (self.mouse_buttons & mb.bit != 0) {
+                        self.mouse_buttons &= ~mb.bit;
+                        self.last_mouse_cell = null;
+                        if (self.ctx.mouse_mode != .off) {
+                            if (mouse_mod.reportsRelease(self.ctx.mouse_mode)) {
+                                const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+                                // Keep the original button code: SGR release must name
+                                // the button that went up, or tcell v3 (lazygit)
+                                // leaves it marked as held and later motion looks
+                                // like a drag/click.
+                                self.reportMouse(mb.code, false, false, cc.col, cc.row);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             // App-owned mouse reports to the PTY (DECSET 1000/1002/1003);
             // Shift/Alt bypasses to local selection (foot parity).
             if (self.ctx.mouse_mode != .off and !mods.shift and !mods.alt) {
-                const bit: u8 = switch (button) {
-                    0x110 => 1,
-                    0x111 => 2,
-                    0x112 => 4,
-                    else => return,
-                };
-                const code: u8 = switch (button) {
-                    0x110 => 0,
-                    0x112 => 1,
-                    0x111 => 2,
-                    else => return,
-                };
+                const mb = mouse_btn orelse return;
                 const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
                 if (state == 1) {
                     // Compositors may repeat a press while a button is held;
                     // only the 0 -> 1 transition is a click for the app.
-                    if (self.mouse_buttons & bit != 0) return;
-                    self.mouse_buttons |= bit;
-                    self.reportMouse(code, true, false, cc.col, cc.row);
-                } else {
-                    // Likewise ignore a stray release whose press we never
-                    // saw. X10 compatibility (DECSET 9) has no release report.
-                    if (self.mouse_buttons & bit == 0) return;
-                    self.mouse_buttons &= ~bit;
-                    if (mouse_mod.reportsRelease(self.ctx.mouse_mode)) {
-                        // Keep the original button code: SGR release must name
-                        // the button that went up, or tcell v3 (lazygit)
-                        // leaves it marked as held and later motion looks
-                        // like a drag/click.
-                        self.reportMouse(code, false, false, cc.col, cc.row);
-                    }
+                    if (self.mouse_buttons & mb.bit != 0) return;
+                    self.mouse_buttons |= mb.bit;
+                    self.last_mouse_cell = null;
+                    self.reportMouse(mb.code, true, false, cc.col, cc.row);
                 }
                 return;
             }
@@ -7625,6 +7668,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const self: *Self = @ptrCast(@alignCast(data));
             self.markActivity();
             if (!cfg.mouse) return;
+            if (self.close_confirm != null) return;
             if (axis != 0) return; // vertical only
             // Modern compositors pair every scroll with value120 (notches
             // and touchpads alike); once seen, it owns scrolling and this
@@ -7667,7 +7711,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 }
                 return;
             }
-            if (self.ctx.mouse_mode != .off and !mods.shift) {
+            if (self.ctx.mouse_mode != .off and !mods.shift and !mods.alt) {
                 // Wheel to the app: 64 up, 65 down (press only). Wayland
                 // vertical value > 0 scrolls content down. With frame events
                 // available, hold until the frame ends: a paired value120
@@ -7704,12 +7748,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.pointer_has_frame = true;
             // No value120 in this frame: the buffered legacy axis is the
             // only scroll report, so emit it once here.
-            if (!self.axis_has_v120 and self.mouse_axis_pending != 0) {
-                const value = self.mouse_axis_pending;
-                self.mouse_axis_pending = 0;
-                const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
-                self.reportMouse(if (value > 0) 65 else 64, true, false, cc.col, cc.row);
-            }
+            const value = self.mouse_axis_pending;
+            self.mouse_axis_pending = 0;
+            if (!cfg.mouse or self.axis_has_v120 or value == 0) return;
+            if (self.close_confirm != null or (cfg.indium and self.menu.open)) return;
+            const mods = self.currentMods();
+            if (self.ctx.mouse_mode == .off or mods.shift or mods.alt) return;
+            const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+            self.reportMouse(if (value > 0) 65 else 64, true, false, cc.col, cc.row);
         }
 
         fn appOnPointerAxisSource(data: ?*anyopaque, pointer: ?*P.Pointer, axis_source: u32) callconv(.c) void {
@@ -7727,6 +7773,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // so the next gesture starts clean instead of inheriting drift.
             self.axis_accum = 0;
             self.axis_notch_accum = 0;
+            self.mouse_axis_pending = 0;
         }
 
         fn appOnPointerAxisDiscrete(data: ?*anyopaque, pointer: ?*P.Pointer, axis: u32, discrete: i32) callconv(.c) void {
@@ -7741,6 +7788,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const self: *Self = @ptrCast(@alignCast(data));
             self.markActivity();
             if (!cfg.mouse) return;
+            if (self.close_confirm != null) return;
             if (axis != 0) return; // vertical only
             // First sighting promotes value120 to the single scroll
             // authority (wheel notches arrive as ±120; touchpads stream
@@ -7799,7 +7847,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 }
                 return;
             }
-            if (self.ctx.mouse_mode != .off and !mods.shift) {
+            if (self.ctx.mouse_mode != .off and !mods.shift and !mods.alt) {
                 // Wheel to the app: 64 up, 65 down (press only), once per
                 // whole notch regardless of the scrollback scroll-step.
                 if (delta_notches == 0) return;
