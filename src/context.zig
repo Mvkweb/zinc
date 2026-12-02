@@ -128,7 +128,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         bracketed_paste: bool = false,
         /// DECLRMM/IRM (CSI 4 h): shift row right on input.
         insert_mode: bool = false,
-        /// Mouse tracking (DECSET 1000/1002/1003) + SGR extend (1006).
+        /// Mouse tracking (DECSET 9/1000/1002/1003) + SGR extend (1006).
         mouse_mode: mouse_mod.MouseMode = .off,
         mouse_sgr: bool = false,
         /// Alt-screen state (DECSET 47/1047/1048/1049).
@@ -1249,9 +1249,10 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                                 self.cursor_row = @min(self.alt_saved_row, self.grid.rows -| 1);
                                 self.pending_wrap = self.alt_saved_wrap and self.alt_saved_col < self.grid.cols and self.alt_saved_row < self.grid.rows;
                             },
-                            1000 => self.mouse_mode = if (set) .x10 else .off,
-                            1002 => self.mouse_mode = if (set) .button_event else .off,
-                            1003 => self.mouse_mode = if (set) .any_event else .off,
+                            9 => self.setMouseTracking(.x10, set),
+                            1000 => self.setMouseTracking(.normal, set),
+                            1002 => self.setMouseTracking(.button_event, set),
+                            1003 => self.setMouseTracking(.any_event, set),
                             1006 => self.mouse_sgr = set,
                             1004 => self.focus_tracking = set,
                             2004 => self.bracketed_paste = set,
@@ -1263,6 +1264,17 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                     }
                 },
                 else => {},
+            }
+        }
+
+        /// Foot/XTerm-aligned mouse tracking update: `?1006` (format) stays
+        /// independent of `?9/?1000/?1002/?1003` (tracking), and disabling one
+        /// tracking mode only resets to `.off` if it is the active mode.
+        fn setMouseTracking(self: *Self, mode: mouse_mod.MouseMode, set: bool) void {
+            if (set) {
+                self.mouse_mode = mode;
+            } else if (self.mouse_mode == mode) {
+                self.mouse_mode = .off;
             }
         }
 
@@ -2338,6 +2350,8 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.seen_semantic_prompt = false;
             self.cur_link = 0;
             self.decckm = false;
+            self.mouse_mode = .off;
+            self.mouse_sgr = false;
             self.decscusr_style = null;
             self.decscusr_blink = null;
             self.utf8_carry_len = 0;
@@ -3071,6 +3085,26 @@ test "decset cursor visibility + mouse modes" {
     try std.testing.expectEqual(mouse_mod.MouseMode.button_event, ctx.mouse_mode);
     ctx.parse("\x1b[?1002l");
     try std.testing.expectEqual(mouse_mod.MouseMode.off, ctx.mouse_mode);
+    // Encoding mode (?1006) stays independent of tracking disable (?1000l):
+    // apps that send ?1006h before clearing unused modes must keep SGR.
+    ctx.parse("\x1b[?1000l\x1b[?1002h");
+    try std.testing.expect(ctx.mouse_sgr);
+    try std.testing.expectEqual(mouse_mod.MouseMode.button_event, ctx.mouse_mode);
+    // Disabling a different tracking mode does not turn off active tracking.
+    ctx.parse("\x1b[?1000l");
+    try std.testing.expectEqual(mouse_mod.MouseMode.button_event, ctx.mouse_mode);
+    // Hard reset (RIS) clears both tracking and encoding.
+    ctx.parse("\x1bc");
+    try std.testing.expectEqual(mouse_mod.MouseMode.off, ctx.mouse_mode);
+    try std.testing.expect(!ctx.mouse_sgr);
+    // DECSET 1000 is normal tracking (press+release); DECSET 9 is the
+    // press-only X10 compatibility mode.
+    ctx.parse("\x1b[?1000h");
+    try std.testing.expectEqual(mouse_mod.MouseMode.normal, ctx.mouse_mode);
+    try std.testing.expect(mouse_mod.reportsRelease(ctx.mouse_mode));
+    ctx.parse("\x1b[?1000l\x1b[?9h");
+    try std.testing.expectEqual(mouse_mod.MouseMode.x10, ctx.mouse_mode);
+    try std.testing.expect(!mouse_mod.reportsRelease(ctx.mouse_mode));
 }
 
 test "decscusr cursor style override" {
