@@ -33,6 +33,15 @@ A list of what zinc does.
 * **Consistent box glyphs.** `font-nerd-symbols = true` draws box-drawing lines and private-use icons with the Nerd Font fallback face, so adjacent cells align and borders have no seams. Off by default.
 * **Keycap emoji.** Renders compound keycap symbols (like `1️⃣`) as a unit without splitting them across lines.
 
+## Tabs
+
+* **Terminal tabs.** Multiple terminals per window, each with its own shell, scrollback, images and overlays. Background tabs keep parsing so their history stays live. `Ctrl+Shift+T` opens a tab, `Ctrl+Shift+W` closes it, `Ctrl+Tab` / `Ctrl+Shift+Tab` (or `Ctrl+PageDown` / `Ctrl+PageUp`) cycle, `Alt+1..9` jumps (9 = last), `Ctrl+Shift+PageUp` / `PageDown` reorders, and `Ctrl+Shift+N` opens a new window.
+* **Auto-hiding tab bar.** The strip appears with two or more tabs (`tab-bar = auto`), merges into the client-side header on GNOME, and sits above the terminal elsewhere. `always` / `never` override. Click a tab to focus, middle-click or the × to close, the + button for a new tab, and scroll over the strip to cycle.
+* **Inherited cwd.** New tabs start in the active tab's working directory (OSC 7 / `/proc` fallback), independent of the cross-window `session-inherit-cwd`. Toggle with `tab-inherit-cwd`.
+* **Close confirmation.** Closing a tab or window with a running command asks first (`tab-close-confirm`). Enter closes, Esc cancels.
+* **Activity dot.** A background tab that produces output gets a dot on its tab label until you view it.
+* **Per-tab state.** Selection, search, copy mode, scroll position and hover persist across tab switches; font zoom and theme stay window-wide.
+
 ## Sessions
 
 * **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` to start in an explicit directory instead.

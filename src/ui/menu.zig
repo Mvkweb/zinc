@@ -5,7 +5,7 @@
 //! - Preserves the centered `30` `zinc` animated Bayer hero + `DitherTabs` pill bar
 //!   with GPU-accelerated Bayer switches (`560ms` radial click ripples) and TTY
 //!   wallpaper-derived theme (`Theme.fromTerminal`).
-//! - Exposes all `config-version = 10` settings across 5 clean categories (`Look`,
+//! - Exposes all `config-version = 11` settings across 5 clean categories (`Look`,
 //!   `Cursor`, `Scroll`, `Editors`, `Window`), emitting atomic config writes so
 //!   the existing kernel `inotify` watcher (`config_fd`) live-reloads changes
 //!   with zero polling.
@@ -78,6 +78,10 @@ pub const HELP_BINDS = [_]HelpSpec{
     .{ .keys = "Left / Right", .desc = "Switch Settings / Help / About / Quit" },
     .{ .keys = "Up / Down / Enter", .desc = "Navigate & edit card rows" },
     .{ .keys = "Ctrl + Shift + C/V", .desc = "Copy / paste Wayland clipboard" },
+    .{ .keys = "Ctrl + Shift + T/W", .desc = "New tab / close tab" },
+    .{ .keys = "Ctrl + Tab / Shift+Tab", .desc = "Next / previous tab" },
+    .{ .keys = "Alt + 1..9", .desc = "Jump to tab (9 = last)" },
+    .{ .keys = "Ctrl + Shift + N", .desc = "New window" },
     .{ .keys = "Ctrl + Shift + F", .desc = "Search terminal scrollback" },
     .{ .keys = "Ctrl + + / - / 0", .desc = "Zoom terminal font size" },
     .{ .keys = "Ctrl + Click", .desc = "Open file / folder / hyperlink" },
@@ -144,6 +148,10 @@ const SettingId = enum {
     decorations,
     window_width,
     window_height,
+    tab_bar,
+    tab_inherit_cwd,
+    tab_close_confirm,
+    tab_alt_digits,
     shell,
     login_shell,
     session_inherit_cwd,
@@ -216,6 +224,10 @@ const WINDOW_ROWS = [_]SettingRowDef{
     .{ .id = .decorations, .title = "Window Decorations", .desc = "Server / client / borderless chrome", .kind = .choice, .restart_hint = true },
     .{ .id = .window_width, .title = "Initial Columns", .desc = "Floating window width in cells", .kind = .stepper, .restart_hint = true },
     .{ .id = .window_height, .title = "Initial Rows", .desc = "Floating window height in cells", .kind = .stepper, .restart_hint = true },
+    .{ .id = .tab_bar, .title = "Tab Bar", .desc = "Auto at 2+ tabs, always, or never", .kind = .choice },
+    .{ .id = .tab_inherit_cwd, .title = "Tab Inherit CWD", .desc = "New tabs start in active tab folder", .kind = .toggle },
+    .{ .id = .tab_close_confirm, .title = "Tab Close Confirm", .desc = "Prompt before closing running command", .kind = .toggle },
+    .{ .id = .tab_alt_digits, .title = "Alt+1..9 Tab Jump", .desc = "Switch tabs with Alt+digit shortcuts", .kind = .toggle },
     .{ .id = .shell, .title = "Shell Command", .desc = "Binary or command (empty = login shell)", .kind = .text, .restart_hint = true },
     .{ .id = .login_shell, .title = "Login Shell", .desc = "Prepend '-' to shell argv[0]", .kind = .toggle, .restart_hint = true },
     .{ .id = .session_inherit_cwd, .title = "Inherit Last CWD", .desc = "New windows start in last Zinc folder", .kind = .toggle, .restart_hint = true },
@@ -303,7 +315,7 @@ pub const Theme = struct {
     accent_fg: u32 = 0x09090D,
     danger: u32 = 0xE06C75,
 
-    fn mixRgb(a: u32, b: u32, t255: u32) u32 {
+    pub fn mixRgb(a: u32, b: u32, t255: u32) u32 {
         const inv = 255 - t255;
         const r = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t255 + 127) / 255;
         const g = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t255 + 127) / 255;
@@ -410,6 +422,10 @@ pub const SettingsSnapshot = struct {
     decorations: config_mod.DecorationMode = .auto,
     window_width: ?u16 = null,
     window_height: ?u16 = null,
+    tab_bar: config_mod.TabBarMode = .auto,
+    tab_inherit_cwd: bool = true,
+    tab_close_confirm: bool = true,
+    tab_alt_digits: bool = true,
     shell_buf: [160]u8 = @splat(0),
     shell_len: usize = 0,
     login_shell: bool = false,
@@ -451,6 +467,10 @@ pub const SettingsSnapshot = struct {
             .decorations = rc.decorations orelse base.decorations,
             .window_width = rc.window_width orelse base.window_width,
             .window_height = rc.window_height orelse base.window_height,
+            .tab_bar = rc.tab_bar orelse .auto,
+            .tab_inherit_cwd = rc.tab_inherit_cwd orelse base.tab_inherit_cwd,
+            .tab_close_confirm = rc.tab_close_confirm orelse base.tab_close_confirm,
+            .tab_alt_digits = rc.tab_alt_digits orelse base.tab_alt_digits,
             .login_shell = rc.login_shell orelse base.login_shell,
             .session_inherit_cwd = rc.session_inherit_cwd orelse base.session_inherit_cwd,
         };
@@ -905,6 +925,9 @@ pub const Menu = struct {
             .selection_single_cell => self.snap.selection_single_cell,
             .find_match_numbers => self.snap.find_match_numbers,
             .dir_cd_ls => self.snap.dir_cd_ls,
+            .tab_inherit_cwd => self.snap.tab_inherit_cwd,
+            .tab_close_confirm => self.snap.tab_close_confirm,
+            .tab_alt_digits => self.snap.tab_alt_digits,
             .login_shell => self.snap.login_shell,
             .session_inherit_cwd => self.snap.session_inherit_cwd,
             else => false,
@@ -950,6 +973,10 @@ pub const Menu = struct {
             .decorations => "decorations",
             .window_width => "window-width",
             .window_height => "window-height",
+            .tab_bar => "tab-bar",
+            .tab_inherit_cwd => "tab-inherit-cwd",
+            .tab_close_confirm => "tab-close-confirm",
+            .tab_alt_digits => "tab-alt-digits",
             .shell => "shell",
             .login_shell => "login-shell",
             .session_inherit_cwd => "session-inherit-cwd",
@@ -968,6 +995,9 @@ pub const Menu = struct {
             .selection_single_cell => self.snap.selection_single_cell = next,
             .find_match_numbers => self.snap.find_match_numbers = next,
             .dir_cd_ls => self.snap.dir_cd_ls = next,
+            .tab_inherit_cwd => self.snap.tab_inherit_cwd = next,
+            .tab_close_confirm => self.snap.tab_close_confirm = next,
+            .tab_alt_digits => self.snap.tab_alt_digits = next,
             .login_shell => self.snap.login_shell = next,
             .session_inherit_cwd => self.snap.session_inherit_cwd = next,
             else => return .none,
@@ -1143,6 +1173,20 @@ pub const Menu = struct {
                 else => blk: {
                     self.snap.decorations = .none;
                     break :blk "none";
+                },
+            },
+            .tab_bar => switch (opt_idx) {
+                0 => blk: {
+                    self.snap.tab_bar = .auto;
+                    break :blk "auto";
+                },
+                1 => blk: {
+                    self.snap.tab_bar = .always;
+                    break :blk "always";
+                },
+                else => blk: {
+                    self.snap.tab_bar = .never;
+                    break :blk "never";
                 },
             },
             else => return .none,
@@ -2043,7 +2087,7 @@ pub const Menu = struct {
     fn choiceCount(id: SettingId) u8 {
         return switch (id) {
             .alpha_blending => 2,
-            .cursor_style, .find_number_scale => 3,
+            .cursor_style, .find_number_scale, .tab_bar => 3,
             .dir_cd_mod, .dir_open_mod, .decorations => 4,
             else => 2,
         };
@@ -2074,6 +2118,11 @@ pub const Menu = struct {
                 2 => "CSD",
                 else => "None",
             },
+            .tab_bar => switch (idx) {
+                0 => "Auto",
+                1 => "Always",
+                else => "Never",
+            },
             else => "",
         };
     }
@@ -2098,6 +2147,11 @@ pub const Menu = struct {
                 .server => 1,
                 .csd => 2,
                 .none => 3,
+            },
+            .tab_bar => switch (self.snap.tab_bar) {
+                .auto => 0,
+                .always => 1,
+                .never => 2,
             },
             else => 0,
         };
@@ -3562,7 +3616,7 @@ pub const Menu = struct {
         });
         try appendDinkieIconGpu(gpa, instances, card_vis, rc.x + 19, rc.y + 19, 2, DINKIE_RESTORE, if (armed or reset_hov) th.danger else th.tab_fg, ga);
         try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Confirm Reset" else "Restore Defaults", rc.x + 58, rc.y + 13, rc.w - 70, if (armed or reset_hov) th.danger else th.title_fg, .bold, atlas_size, ga);
-        try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Click again to overwrite" else "Reset config-version = 10", rc.x + 58, rc.y + 35, rc.w - 70, th.muted_fg, .regular, atlas_size, ga);
+        try appendTextBoundGpu(gpa, instances, glyphs, card_vis, if (armed) "Click again to overwrite" else "Reset config-version = 11", rc.x + 58, rc.y + 35, rc.w - 70, th.muted_fg, .regular, atlas_size, ga);
 
         // 4. Bottom Borderless Polaris Credits Card (`about-credits-card` with Dinkie pixel heart).
         const cr = Box{ .x = ab.credits.x, .y = ab.credits.y + y_off_i, .w = ab.credits.w, .h = ab.credits.h };
@@ -4100,7 +4154,7 @@ pub const Menu = struct {
             software.fillRoundedRectPremult(buf, W, H, ab.reset_card.x + 12, ab.reset_card.y + 14, 36, 36, 10, th.icon_bg, 255, 0, 0, false, null);
             blitDinkieCpu(buf, W, H, ab.reset_card.x + 19, ab.reset_card.y + 19, 2, DINKIE_RESTORE, if (self.reset_armed_ms > 0) th.danger else th.tab_fg);
             blitTextBoundCpu(buf, W, H, atlas, glyphs, if (self.reset_armed_ms > 0) "Confirm Reset" else "Restore Defaults", ab.reset_card.x + 58, ab.reset_card.y + 13, ab.reset_card.w - 70, th.title_fg, .bold);
-            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Reset config-version = 10", ab.reset_card.x + 58, ab.reset_card.y + 35, ab.reset_card.w - 70, th.muted_fg, .regular);
+            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Reset config-version = 11", ab.reset_card.x + 58, ab.reset_card.y + 35, ab.reset_card.w - 70, th.muted_fg, .regular);
             software.fillRoundedRectPremult(buf, W, H, ab.credits.x, ab.credits.y, ab.credits.w, ab.credits.h, 14, th.tile_bg, 255, 0, 0, false, null);
             software.fillRoundedRectPremult(buf, W, H, ab.credits.x + 12, ab.credits.y + 14, 36, 36, 10, th.icon_bg, 255, 0, 0, false, null);
             blitDinkieCpu(buf, W, H, ab.credits.x + 19, ab.credits.y + 18, 2, DINKIE_HEART, th.accent_hi);
@@ -4339,4 +4393,50 @@ test "dinkie icons merge horizontal pixel spans without bit overflow" {
     try std.testing.expectEqual(@as(f32, 2.0), last.rect[3]);
     // Documents has 55 lit pixels, span-merged to 25 quads.
     try std.testing.expect(inst.items.len <= 28);
+}
+
+test "window tab settings write expected config keys and values" {
+    var rc = config_parser.RuntimeConfig{};
+    defer rc.deinit(std.testing.allocator);
+    rc.tab_bar = .always;
+    rc.tab_inherit_cwd = false;
+    rc.tab_close_confirm = false;
+    rc.tab_alt_digits = false;
+
+    var m = Menu{};
+    m.syncConfig(config_mod.full, &rc, false);
+    try std.testing.expectEqual(config_mod.TabBarMode.always, m.snap.tab_bar);
+    try std.testing.expectEqual(@as(u8, 1), m.currentChoiceIdx(.tab_bar));
+    try std.testing.expect(!m.boolValue(.tab_inherit_cwd));
+    try std.testing.expect(!m.boolValue(.tab_close_confirm));
+    try std.testing.expect(!m.boolValue(.tab_alt_digits));
+
+    switch (m.applyChoiceSetting(.tab_bar, 2)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("tab-bar", cw.key);
+            try std.testing.expectEqualStrings("never", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
+    switch (m.toggleBoolSetting(.tab_inherit_cwd, 0.5, 0.5)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("tab-inherit-cwd", cw.key);
+            try std.testing.expectEqualStrings("true", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
+    switch (m.toggleBoolSetting(.tab_close_confirm, 0.5, 0.5)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("tab-close-confirm", cw.key);
+            try std.testing.expectEqualStrings("true", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
+    switch (m.toggleBoolSetting(.tab_alt_digits, 0.5, 0.5)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("tab-alt-digits", cw.key);
+            try std.testing.expectEqualStrings("true", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
 }
