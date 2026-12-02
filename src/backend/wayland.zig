@@ -2992,6 +2992,21 @@ pub fn App(comptime cfg: config_mod.Config) type {
             return @intCast(@max(@as(u16, self.bg_opacity), @min(255, @as(u16, self.bg_opacity) + boost)));
         }
 
+        fn dmgMergeBox(dmg: *software.Damage, W: u32, H: u32, rx: i32, ry: i32, rw: i32, rh: i32) void {
+            const x0 = @max(rx, 0);
+            const y0 = @max(ry, 0);
+            const x1 = @min(rx + rw, @as(i32, @intCast(W)));
+            const y1 = @min(ry + rh, @as(i32, @intCast(H)));
+            if (x0 < x1 and y0 < y1) {
+                dmgMerge(dmg, .{
+                    .x = @intCast(x0),
+                    .y = @intCast(y0),
+                    .w = @intCast(x1 - x0),
+                    .h = @intCast(y1 - y0),
+                });
+            }
+        }
+
         fn fillRoundedDmg(
             self: *Self,
             W: u32,
@@ -3010,18 +3025,29 @@ pub fn App(comptime cfg: config_mod.Config) type {
         ) void {
             if (rw <= 0 or rh <= 0 or W == 0 or H == 0) return;
             software.fillRoundedRectPremult(self.pool_pixels, W, H, rx, ry, rw, rh, radius, fill_rgb, fill_op, border_rgb, border_op, sheen, null);
-            const x0 = @max(rx, 0);
-            const y0 = @max(ry, 0);
-            const x1 = @min(rx + rw, @as(i32, @intCast(W)));
-            const y1 = @min(ry + rh, @as(i32, @intCast(H)));
-            if (x0 < x1 and y0 < y1) {
-                dmgMerge(dmg, .{
-                    .x = @intCast(x0),
-                    .y = @intCast(y0),
-                    .w = @intCast(x1 - x0),
-                    .h = @intCast(y1 - y0),
-                });
-            }
+            dmgMergeBox(dmg, W, H, rx, ry, rw, rh);
+        }
+
+        fn fillDitherDmg(
+            self: *Self,
+            W: u32,
+            H: u32,
+            rx: i32,
+            ry: i32,
+            rw: i32,
+            rh: i32,
+            radius: u8,
+            c0_rgb: u32,
+            c0_op: u8,
+            c1_rgb: u32,
+            c1_op: u8,
+            cell_px: u8,
+            clip: ?software.LayerClip,
+            dmg: *software.Damage,
+        ) void {
+            if (rw <= 0 or rh <= 0 or W == 0 or H == 0) return;
+            software.fillDitherRectPremult(self.pool_pixels, W, H, rx, ry, rw, rh, radius, c0_rgb, c0_op, c1_rgb, c1_op, false, true, cell_px, 0, clip);
+            dmgMergeBox(dmg, W, H, rx, ry, rw, rh);
         }
 
         /// Tab title for a tab index: OSC title, else "zinc".
@@ -3031,7 +3057,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         /// Draw the tab strip (merged into the CSD header row, or standalone),
-        /// matching the live TTY palette and rounded Escape UI chrome.
+        /// matching dither-sdk's underline indicator in the live TTY accent.
         fn drawTabBar(self: *Self, W: u32, H: u32, dmg: *software.Damage) void {
             const tl = self.tabLayout() orelse return;
             const sh: u32 = @intCast(tl.h);
@@ -3049,12 +3075,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             const cw = self.cell_w;
             const ch = self.cell_h;
-            const pad_v = if (tl.h >= self.scalePx(32)) self.scalePx(4) else self.scalePx(3);
-            const bar_h: i32 = @max(1, tl.h - pad_v * 2);
-            const pill_rad: u8 = @intCast(std.math.clamp(self.scalePx(7), 4, 12));
             const btn_rad: u8 = @intCast(std.math.clamp(self.scalePx(5), 3, 10));
-            const active_rgb = menu_mod.Theme.mixRgb(th.tile_bg, self.ctx.bg & 0xFFFFFF, 72);
-            const active_a = self.chromeAlpha(42);
+            const cell_px: u8 = @intCast(std.math.clamp(self.scalePx(2), 1, 6));
             const max_tabs_x = @min(@as(i32, @intCast(W)), tl.plus.x - tl.gap);
             var i: usize = 0;
             while (i < tl.n) : (i += 1) {
@@ -3065,35 +3087,41 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const rx: i32 = @max(0, r.x);
                 const rw: i32 = @max(0, @min(r.w, max_tabs_x - rx));
                 if (rw == 0) continue;
-                const ry = r.y + pad_v;
-                // Rounded floating pill matching Escape UI cards.
-                if (is_active) {
-                    self.fillRoundedDmg(W, H, rx, ry, rw, bar_h, pill_rad, active_rgb, active_a, th.card_border, 220, true, dmg);
-                    const acc_w = @min(rw - self.scalePx(16), @max(self.scalePx(18), @divFloor(rw, 2)));
-                    if (acc_w > 0) {
-                        const acc_h = @max(2, self.scalePx(2));
-                        const acc_x = rx + @divFloor(rw - acc_w, 2);
-                        const acc_y = ry + bar_h - acc_h - self.scalePx(1);
-                        self.fillRoundedDmg(W, H, acc_x, acc_y, acc_w, acc_h, @intCast(@divFloor(acc_h, 2)), th.accent, 255, 0, 0, false, dmg);
-                    }
-                } else if (is_hover) {
-                    self.fillRoundedDmg(W, H, rx, ry, rw, bar_h, pill_rad, th.row_hover, 200, th.divider, 150, false, dmg);
-                } else if (i + 1 < tl.n and i + 1 != self.tabs.active and self.tab_hover != i + 1) {
-                    const sep_x = rx + rw + @divFloor(tl.gap, 2);
-                    const sep_h: u32 = @intCast(@max(4, bar_h - self.scalePx(10)));
-                    const sep_y: u32 = @intCast(@max(0, ry + @divFloor(bar_h - @as(i32, @intCast(sep_h)), 2)));
-                    if (sep_x >= 0 and sep_x + @as(i32, @intCast(sc)) <= max_tabs_x) {
-                        software.fillRect(self.pool_pixels, W, H, @intCast(sep_x), sep_y, sc, sep_h, premultArgb(th.divider, 165), dmg);
+                if (is_hover) {
+                    // Flat full-slot hover: whole tab column (half the gap on
+                    // each side so neighbours meet), top edge down to the divider.
+                    const half_gap = @divFloor(tl.gap, 2);
+                    const hx0 = @max(0, rx - half_gap);
+                    const hx1 = @min(max_tabs_x, rx + rw + half_gap);
+                    const hy0 = @max(0, r.y);
+                    const hy1 = r.y + r.h - @as(i32, @intCast(sc));
+                    if (hx1 > hx0 and hy1 > hy0) {
+                        software.fillRectBlend(self.pool_pixels, W, H, hx0, hy0, @intCast(hx1 - hx0), @intCast(hy1 - hy0), th.row_hover, if (is_active) 120 else 175, dmg);
                     }
                 }
-                // Circular activity pip for background tabs with unseen output.
+                // Active tab: Bayer 4x4 underline flare in the TTY accent along
+                // the bottom divider (dither-sdk Traffic/Errors/Latency look).
+                if (is_active) {
+                    const ind_pad = self.scalePx(4);
+                    const ind_w = @max(self.scalePx(12), rw - ind_pad * 2);
+                    const ind_x = rx + @divFloor(rw - ind_w, 2);
+                    const ind_h = @min(tl.h - @as(i32, @intCast(sc)) - 2, @max(@as(i32, cell_px) * 3, self.scalePx(7)));
+                    const bot_y = r.y + r.h - @as(i32, @intCast(sc));
+                    if (ind_h > 0 and bot_y > ind_h) {
+                        self.fillDitherDmg(W, H, ind_x, bot_y - ind_h, ind_w, ind_h, 0, 0, 0, th.accent, 225, cell_px, null, dmg);
+                    }
+                    if (bot_y >= 0) {
+                        software.fillRect(self.pool_pixels, W, H, @intCast(@max(0, ind_x)), @intCast(bot_y), @intCast(@max(1, ind_w)), sc, 0xFF000000 | th.accent_hi, dmg);
+                    }
+                }
+                // Subtle circular accent pip for unseen background output.
                 const has_dot = !is_active and self.tabs.items.items[i].activity;
                 if (has_dot) {
                     const dot_sz = @max(4, self.scalePx(5));
                     const dot_x = r.x + self.scalePx(8);
                     const dot_y = r.y + @divFloor(r.h - dot_sz, 2);
                     if (dot_x + dot_sz <= max_tabs_x) {
-                        self.fillRoundedDmg(W, H, dot_x, dot_y, dot_sz, dot_sz, @intCast(@divFloor(dot_sz, 2)), th.accent_hi, 255, 0, 0, false, dmg);
+                        self.fillRoundedDmg(W, H, dot_x, dot_y, dot_sz, dot_sz, @intCast(@divFloor(dot_sz, 2)), th.accent_hi, 240, 0, 0, false, dmg);
                     }
                 }
                 const text_x = tl.textStartX(i, has_dot);
@@ -3117,7 +3145,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         count += 1;
                         j += l;
                     }
-                    const fg: u32 = 0xFF000000 | (if (is_active) th.title_fg else th.tab_fg);
+                    const fg: u32 = 0xFF000000 | (if (is_active) th.accent_hi else if (is_hover) th.title_fg else th.tab_fg);
                     const ty: u32 = @intCast(@max(0, r.y + @divFloor(r.h - ch, 2)));
                     if (!truncated) {
                         self.drawBarTextUtf8Clipped(title[0..j], fg, text_x, ty, cw, W, H, text_lim, dmg);
@@ -3157,24 +3185,85 @@ pub fn App(comptime cfg: config_mod.Config) type {
             software.fillRect(self.pool_pixels, W, H, @intCast(@max(0, pcx)), @intCast(@max(0, pcy - arm)), sc, span, pc, dmg);
         }
 
-        /// Close-confirm dialog geometry (HiDPI-scaled centered box + two buttons).
+        /// Close-confirm dialog geometry: HiDPI-scaled centered card with a
+        /// dither-sdk style footer (compact `md` buttons, right-aligned).
         fn confirmLayout(self: *const Self) struct { box: tabbar_mod.Rect, yes: tabbar_mod.Rect, no: tabbar_mod.Rect } {
-            const min_msg_w = 37 * self.cell_w + self.scalePx(32);
+            const cw = self.cell_w;
+            const pad = self.scalePx(20);
+            const gap = self.scalePx(8);
+            const btn_h: i32 = @max(self.scalePx(36), self.cell_h + self.scalePx(14));
+            // Equal-width buttons sized for the longer label ("Cancel") + px-4.
+            const want_btn_w: i32 = @max(self.scalePx(88), 6 * cw + self.scalePx(32));
             const max_w = @max(self.scalePx(240), self.width - self.scalePx(40));
-            const want_w = @max(self.scalePx(360), min_msg_w);
+            const want_w = @max(@max(self.scalePx(380), 37 * cw + pad * 2), want_btn_w * 2 + gap + pad * 2);
             const bw: i32 = @min(want_w, max_w);
-            const btn_h: i32 = @max(self.scalePx(32), self.cell_h + self.scalePx(14));
-            const bh: i32 = @max(self.scalePx(118), self.cell_h * 2 + btn_h + self.scalePx(44));
+            const btn_w: i32 = @max(1, @min(want_btn_w, @divFloor(bw - pad * 2 - gap, 2)));
+            const bh: i32 = pad + self.cell_h * 2 + self.scalePx(6) + self.scalePx(20) + btn_h + pad;
             const bx = @divFloor(self.width - bw, 2);
             const by = @divFloor(self.height - bh, 2);
-            const pad = self.scalePx(14);
-            const btn_w: i32 = @divFloor(bw - pad * 3, 2);
-            const btn_y = by + bh - btn_h - pad;
+            const btn_y = by + bh - pad - btn_h;
+            const yes_x = bx + bw - pad - btn_w;
             return .{
                 .box = .{ .x = bx, .y = by, .w = bw, .h = bh },
-                .no = .{ .x = bx + pad, .y = btn_y, .w = btn_w, .h = btn_h },
-                .yes = .{ .x = bx + pad * 2 + btn_w, .y = btn_y, .w = btn_w, .h = btn_h },
+                .no = .{ .x = yes_x - gap - btn_w, .y = btn_y, .w = btn_w, .h = btn_h },
+                .yes = .{ .x = yes_x, .y = btn_y, .w = btn_w, .h = btn_h },
             };
+        }
+
+        /// dither-sdk `DitherButton` (gradient fill) in a given ink (the TTY accent):
+        /// `filled` = lit bevel (light dithered down from the top, shade
+        /// dithered up from the bottom, dark hairline); `outline` = 9% tint,
+        /// sparse bottom ramp, 55% hairline. Hover adds the longer highlight
+        /// (filled) or denser ramp (outline). One pass into `pool_pixels`.
+        fn drawDitherButton(self: *Self, W: u32, H: u32, r: tabbar_mod.Rect, filled: bool, hover: bool, ink: u32, dmg: *software.Damage) void {
+            const cell: i32 = std.math.clamp(self.scalePx(2), 1, 8);
+            const rows: f32 = @floatFromInt(@max(1, @divFloor(r.h, cell)));
+            const cells = struct {
+                fn of(n: f32, share: f32) u16 {
+                    return @intFromFloat(@max(2.0, @round(n * share)));
+                }
+            }.of;
+            var ramps: [3]software.DitherRamp = undefined;
+            var n: usize = 0;
+            var spec: software.DitherButton = .{
+                .x = r.x,
+                .y = r.y,
+                .w = r.w,
+                .h = r.h,
+                .radius = @intCast(std.math.clamp(self.scalePx(9), 3, 24)),
+                .cell_px = @intCast(cell),
+                .base_rgb = ink,
+                .base_op = 255,
+                .ramps = &.{},
+                .edge_rgb = ink,
+                .edge_op = 255,
+                .edge_px = @intCast(std.math.clamp(self.scalePx(1), 1, 4)),
+            };
+            if (filled) {
+                const light = software.oklabMix(ink, 0xFFFFFF, 0.42);
+                const dark = software.oklabMix(ink, 0x000000, 0.48);
+                ramps[n] = .{ .rgb = dark, .top = false, .from = 1, .fade = cells(rows, 0.5) };
+                n += 1;
+                ramps[n] = .{ .rgb = light, .top = true, .from = 1, .fade = cells(rows, 0.2) };
+                n += 1;
+                if (hover) {
+                    ramps[n] = .{ .rgb = light, .top = true, .from = 1, .fade = cells(rows, 0.72) };
+                    n += 1;
+                }
+                spec.edge_rgb = software.oklabMix(ink, 0x000000, 0.30);
+            } else {
+                spec.base_op = 23; // color-mix(ink 9%, transparent)
+                ramps[n] = .{ .rgb = ink, .top = false, .from = 0.5, .fade = cells(rows, 0.55) };
+                n += 1;
+                if (hover) {
+                    ramps[n] = .{ .rgb = ink, .op = 179, .top = false, .from = 0.75, .to = 0.0625, .fade = cells(rows, 0.9) };
+                    n += 1;
+                }
+                spec.edge_op = 140; // ink 55%
+            }
+            spec.ramps = ramps[0..n];
+            software.drawDitherButtonPremult(self.pool_pixels, W, H, spec);
+            dmgMergeBox(dmg, W, H, r.x, r.y, r.w, r.h);
         }
 
         fn drawCloseConfirm(self: *Self, W: u32, H: u32, dmg: *software.Damage) void {
@@ -3182,34 +3271,37 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const l = self.confirmLayout();
             const th = self.uiTheme();
             const card_rad: u8 = @intCast(std.math.clamp(self.scalePx(12), 6, 18));
-            const btn_rad: u8 = @intCast(std.math.clamp(self.scalePx(8), 4, 14));
-            // Scrim over the terminal area, matching Escape UI card styling.
             software.fillRectBlend(self.pool_pixels, W, H, 0, 0, @intCast(W), @intCast(H), th.scrim_bg, 0x82, dmg);
             self.fillRoundedDmg(W, H, l.box.x, l.box.y, l.box.w, l.box.h, card_rad, th.card_bg, 248, th.card_border, 235, true, dmg);
-            const no_fill = if (self.close_confirm_hover == .cancel) th.tile_hover else th.tile_bg;
-            const no_border = if (self.close_confirm_hover == .cancel) th.card_border else th.keycap_border;
-            const yes_fill = if (self.close_confirm_hover == .close) menu_mod.Theme.mixRgb(th.danger, 0xFFFFFF, 36) else th.danger;
-            self.fillRoundedDmg(W, H, l.no.x, l.no.y, l.no.w, l.no.h, btn_rad, no_fill, 245, no_border, 220, true, dmg);
-            self.fillRoundedDmg(W, H, l.yes.x, l.yes.y, l.yes.w, l.yes.h, btn_rad, yes_fill, if (self.close_confirm_hover == .close) 248 else 230, yes_fill, 255, true, dmg);
+
+            // Same live TTY accent the Escape/settings UI uses for primary actions.
+            const ink = th.accent;
+            self.drawDitherButton(W, H, l.no, false, self.close_confirm_hover == .cancel, ink, dmg);
+            self.drawDitherButton(W, H, l.yes, true, self.close_confirm_hover == .close, ink, dmg);
+
             const cw = self.cell_w;
             const ch = self.cell_h;
             if (cw > 0 and ch > 0) {
-                const pad_x = self.scalePx(16);
-                const pad_y = self.scalePx(16);
-                const gap_y = self.scalePx(6);
-                const box_lim = l.box.x + l.box.w - pad_x;
+                const pad = self.scalePx(20);
+                const box_lim = l.box.x + l.box.w - pad;
                 const msg = switch (self.close_confirm.?) {
                     .tab => "Close this tab? A command is running.",
                     .window => "Close window? A command is running.",
                 };
-                self.drawBarTextClipped(msg, 0xFF000000 | th.title_fg, l.box.x + pad_x, @intCast(@max(0, l.box.y + pad_y)), cw, W, H, box_lim, dmg);
-                self.drawBarTextClipped("Enter: close   Esc: cancel", 0xFF000000 | th.muted_fg, l.box.x + pad_x, @intCast(@max(0, l.box.y + pad_y + ch + gap_y)), cw, W, H, box_lim, dmg);
-                const cancel_lbl = "Cancel";
-                const close_lbl = "Close";
-                const no_x = l.no.x + @max(self.scalePx(8), @divFloor(l.no.w - @as(i32, @intCast(cancel_lbl.len)) * cw, 2));
-                const yes_x = l.yes.x + @max(self.scalePx(8), @divFloor(l.yes.w - @as(i32, @intCast(close_lbl.len)) * cw, 2));
-                self.drawBarTextClipped(cancel_lbl, 0xFF000000 | th.title_fg, no_x, @intCast(@max(0, l.no.y + @divFloor(l.no.h - ch, 2))), cw, W, H, l.no.x + l.no.w - self.scalePx(6), dmg);
-                self.drawBarTextClipped(close_lbl, 0xFF000000 | th.accent_fg, yes_x, @intCast(@max(0, l.yes.y + @divFloor(l.yes.h - ch, 2))), cw, W, H, l.yes.x + l.yes.w - self.scalePx(6), dmg);
+                self.drawBarTextClipped(msg, 0xFF000000 | th.title_fg, l.box.x + pad, @intCast(@max(0, l.box.y + pad)), cw, W, H, box_lim, dmg);
+                self.drawBarTextClipped("Enter: close   Esc: cancel", 0xFF000000 | th.muted_fg, l.box.x + pad, @intCast(@max(0, l.box.y + pad + ch + self.scalePx(6))), cw, W, H, box_lim, dmg);
+                const Lbl = struct { r: tabbar_mod.Rect, text: []const u8, fg: u32 };
+                // Filled label uses the accent's contrast ink (as settings' primary buttons).
+                const lbls = [_]Lbl{
+                    .{ .r = l.no, .text = "Cancel", .fg = th.title_fg },
+                    .{ .r = l.yes, .text = "Close", .fg = th.accent_fg },
+                };
+                for (lbls) |b| {
+                    const tw: i32 = @as(i32, @intCast(b.text.len)) * cw;
+                    const tx = b.r.x + @max(self.scalePx(6), @divFloor(b.r.w - tw, 2));
+                    const ty = b.r.y + @divFloor(b.r.h - ch, 2);
+                    self.drawBarTextClipped(b.text, 0xFF000000 | b.fg, tx, @intCast(@max(0, ty)), cw, W, H, b.r.x + b.r.w - self.scalePx(4), dmg);
+                }
             }
         }
 

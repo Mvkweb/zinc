@@ -948,6 +948,210 @@ pub fn fillDitherRectPremult(
     }
 }
 
+/// dither-sdk Bayer thresholds `(rank + 0.5) / 16` (matrices.ts `fromRanks`).
+const BAYER_THR: [16]f32 = blk: {
+    var t: [16]f32 = undefined;
+    for (&t, BAYER_4X4) |*v, rank| v.* = (@as(f32, @floatFromInt(rank)) + 0.5) / 16.0;
+    break :blk t;
+};
+
+fn srgbToLinear(c8: u32) f32 {
+    const c = @as(f32, @floatFromInt(c8 & 0xFF)) / 255.0;
+    return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
+}
+
+fn linearToSrgb(c: f32) u32 {
+    const v = std.math.clamp(c, 0.0, 1.0);
+    const s = if (v <= 0.0031308) v * 12.92 else 1.055 * std.math.pow(f32, v, 1.0 / 2.4) - 0.055;
+    return @intFromFloat(@round(std.math.clamp(s, 0.0, 1.0) * 255.0));
+}
+
+fn toOklab(rgb: u32) [3]f32 {
+    const r = srgbToLinear(rgb >> 16);
+    const g = srgbToLinear(rgb >> 8);
+    const b = srgbToLinear(rgb);
+    const l = std.math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = std.math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = std.math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return .{
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    };
+}
+
+/// CSS `color-mix(in oklab, a, b t)` for opaque RGB: `t` is b's share (0..1).
+/// Runs per draw on a handful of theme colours, never per pixel.
+pub fn oklabMix(a: u32, b: u32, t: f32) u32 {
+    const p = toOklab(a);
+    const q = toOklab(b);
+    const L = p[0] + (q[0] - p[0]) * t;
+    const A = p[1] + (q[1] - p[1]) * t;
+    const B = p[2] + (q[2] - p[2]) * t;
+    const l_ = L + 0.3963377774 * A + 0.2158037573 * B;
+    const m_ = L - 0.1055613458 * A - 0.0638541728 * B;
+    const s_ = L - 0.0894841775 * A - 1.2914855480 * B;
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const s = s_ * s_ * s_;
+    const r = linearToSrgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s);
+    const g = linearToSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s);
+    const bl = linearToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s);
+    return (r << 16) | (g << 8) | bl;
+}
+
+/// One dithered ramp layer of a `DitherButton`, mirroring dither-sdk's
+/// `fillStyle("gradient")`: coverage falls linearly from `from` at the
+/// anchored edge to `to` over `fade` cells, then holds `to`; a cell is lit
+/// when coverage > `(rank + 0.5) / 16`. The cell grid is anchored to the
+/// ramp's edge (CSS `mask-position: left top|bottom`).
+pub const DitherRamp = struct {
+    rgb: u32,
+    /// Layer opacity (CSS `opacity`), 0..255.
+    op: u8 = 255,
+    top: bool,
+    from: f32,
+    to: f32 = 0,
+    fade: u16,
+};
+
+/// dither-sdk `DitherButton` surface: base fill, up to 4 ramp layers framed
+/// so the label band stays clear, and an inset hairline edge on top.
+pub const DitherButton = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: u8,
+    cell_px: u8,
+    base_rgb: u32,
+    base_op: u8,
+    ramps: []const DitherRamp,
+    edge_rgb: u32,
+    edge_op: u8,
+    edge_px: u8 = 1,
+    /// CSS `CLEAR_LABEL` frame: dither only within the top/bottom 30%,
+    /// fading out by 34% so dots frame the text instead of crossing it.
+    clear_label: bool = true,
+};
+
+/// Rows of the CLEAR_LABEL mask: `#000 0 30%, transparent 34% 66%, #000 70%`.
+fn clearLabelMask(f: f32) f32 {
+    if (f <= 0.30 or f >= 0.70) return 1.0;
+    if (f < 0.34) return (0.34 - f) / 0.04;
+    if (f > 0.66) return (f - 0.66) / 0.04;
+    return 0.0;
+}
+
+/// Single-pass dithered button raster: every layer is composited per pixel
+/// in registers and blended once, so it costs one read-modify-write per
+/// covered pixel and allocates nothing.
+pub fn drawDitherButtonPremult(buf: []u32, stride: u32, height: u32, b: DitherButton) void {
+    if (b.w <= 0 or b.h <= 0) return;
+    const st: i32 = @intCast(stride);
+    const ht: i32 = @intCast(height);
+    const x0 = @max(b.x, 0);
+    const y0 = @max(b.y, 0);
+    const x1 = @min(b.x + b.w, st);
+    const y1 = @min(b.y + b.h, ht);
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const max_ramps = 4;
+    const n = @min(b.ramps.len, max_ramps);
+    const fw: f32 = @floatFromInt(b.w);
+    const fh: f32 = @floatFromInt(b.h);
+    const r_eff: f32 = @min(@as(f32, @floatFromInt(b.radius)), @min(fw, fh) * 0.5);
+    const cell: i32 = @max(1, @as(i32, b.cell_px));
+    const edge_px: f32 = @floatFromInt(b.edge_px);
+    const edge_a: f32 = @as(f32, @floatFromInt(b.edge_op)) / 255.0;
+    const base_a: f32 = @as(f32, @floatFromInt(b.base_op)) / 255.0;
+
+    const Rgb = struct {
+        r: f32,
+        g: f32,
+        b: f32,
+        fn of(c: u32) @This() {
+            return .{
+                .r = @as(f32, @floatFromInt((c >> 16) & 0xFF)) / 255.0,
+                .g = @as(f32, @floatFromInt((c >> 8) & 0xFF)) / 255.0,
+                .b = @as(f32, @floatFromInt(c & 0xFF)) / 255.0,
+            };
+        }
+    };
+    const base = Rgb.of(b.base_rgb);
+    const edge = Rgb.of(b.edge_rgb);
+    var ramp_rgb: [max_ramps]Rgb = undefined;
+    for (b.ramps[0..n], 0..) |rp, k| ramp_rgb[k] = Rgb.of(rp.rgb);
+
+    var yy = y0;
+    while (yy < y1) : (yy += 1) {
+        const ly: f32 = @as(f32, @floatFromInt(yy - b.y)) + 0.5;
+        const frame: f32 = if (b.clear_label) clearLabelMask(ly / fh) else 1.0;
+        // Per-row ramp state: coverage level, Bayer row, and layer alpha.
+        var lvl: [max_ramps]f32 = undefined;
+        var trow: [max_ramps]usize = undefined;
+        var ra: [max_ramps]f32 = undefined;
+        for (b.ramps[0..n], 0..) |rp, k| {
+            const step: i32 = if (rp.top)
+                @divFloor(yy - b.y, cell)
+            else
+                @divFloor(b.y + b.h - 1 - yy, cell);
+            // Tiles are whole matrices anchored at the edge, so a bottom
+            // ramp's matrix row counts up from the last tile row.
+            trow[k] = @intCast(if (rp.top) @mod(step, 4) else 3 - @mod(step, 4));
+            const fade: i32 = @max(1, @as(i32, rp.fade));
+            lvl[k] = if (step >= fade)
+                rp.to
+            else
+                rp.from + (rp.to - rp.from) * ((@as(f32, @floatFromInt(step)) + 0.5) / @as(f32, @floatFromInt(fade)));
+            ra[k] = frame * @as(f32, @floatFromInt(rp.op)) / 255.0;
+        }
+
+        const row_off = @as(usize, @intCast(yy)) * stride;
+        var xx = x0;
+        while (xx < x1) : (xx += 1) {
+            const lx: f32 = @as(f32, @floatFromInt(xx - b.x)) + 0.5;
+            const d = roundedBoxSdf(lx, ly, fw, fh, r_eff);
+            const outer = std.math.clamp(0.5 - d, 0.0, 1.0);
+            if (outer <= 0.0) continue;
+
+            // Premultiplied accumulator, source-over per layer.
+            var a = base_a;
+            var cr = base.r * a;
+            var cg = base.g * a;
+            var cb = base.b * a;
+            const tcol: usize = @intCast(@mod(@divFloor(xx - b.x, cell), 4));
+            for (0..n) |k| {
+                const la = ra[k];
+                if (la <= 0.0 or !(lvl[k] > BAYER_THR[trow[k] * 4 + tcol])) continue;
+                const inv = 1.0 - la;
+                cr = ramp_rgb[k].r * la + cr * inv;
+                cg = ramp_rgb[k].g * la + cg * inv;
+                cb = ramp_rgb[k].b * la + cb * inv;
+                a = la + a * inv;
+            }
+            if (edge_a > 0.0) {
+                const ea = edge_a * std.math.clamp(d + edge_px + 0.5, 0.0, 1.0);
+                if (ea > 0.0) {
+                    const inv = 1.0 - ea;
+                    cr = edge.r * ea + cr * inv;
+                    cg = edge.g * ea + cg * inv;
+                    cb = edge.b * ea + cb * inv;
+                    a = ea + a * inv;
+                }
+            }
+            const k255 = outer * 255.0;
+            const pa: u32 = @intFromFloat(@round(a * k255));
+            if (pa == 0) continue;
+            const pr: u32 = @intFromFloat(@round(cr * k255));
+            const pg: u32 = @intFromFloat(@round(cg * k255));
+            const pb: u32 = @intFromFloat(@round(cb * k255));
+            const idx = row_off + @as(usize, @intCast(xx));
+            buf[idx] = blendPremult(buf[idx], (pa << 24) | (pr << 16) | (pg << 8) | pb);
+        }
+    }
+}
+
 /// DitherFx overlay matching dither-sdk's lively.tsx (`sweep` = diagonal hover
 /// band, `ripple` = circular ring from press point) snapped onto a `cell_px` Bayer 4x4 grid.
 pub fn drawDitherFxPremult(
@@ -1549,4 +1753,32 @@ test "blitLayerPremult clips, fades, and reports damage" {
     try std.testing.expectEqual(@as(i32, 1), d.h);
     try std.testing.expect(dst[1 * 4 + 1] != 0xFF101010);
     try std.testing.expectEqual(@as(u32, 0xFF101010), dst[2 * 4 + 1]); // clipped by clip_h=1
+}
+
+test "drawDitherButtonPremult anchors ramps to the edge and clears the label band" {
+    var dst: [40 * 20]u32 = @splat(0xFF000000);
+    const ramps = [_]DitherRamp{.{ .rgb = 0xFFFFFF, .top = false, .from = 1, .fade = 4 }};
+    drawDitherButtonPremult(&dst, 40, 20, .{
+        .x = 0,
+        .y = 0,
+        .w = 40,
+        .h = 20,
+        .radius = 0,
+        .cell_px = 1,
+        .base_rgb = 0x202020,
+        .base_op = 255,
+        .ramps = &ramps,
+        .edge_rgb = 0,
+        .edge_op = 0,
+    });
+    // Bottom row: level 0.875, Bayer row 3 = {15, 7, 13, 5}.
+    try std.testing.expectEqual(@as(u32, 0xFF202020), dst[19 * 40 + 0]);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), dst[19 * 40 + 1]);
+    // Label band (34%..66%) stays the plain base.
+    for (dst[10 * 40 .. 11 * 40]) |px| try std.testing.expectEqual(@as(u32, 0xFF202020), px);
+}
+
+test "oklabMix endpoints round-trip" {
+    try std.testing.expectEqual(@as(u32, 0x000000), oklabMix(0xFFFFFF, 0x000000, 1.0));
+    try std.testing.expectEqual(@as(u32, 0xFFFFFF), oklabMix(0xFFFFFF, 0x000000, 0.0));
 }
