@@ -442,6 +442,8 @@ test {
     _ = @import("config/editors.zig");
     _ = @import("ui/pixora.zig");
     _ = @import("context.zig");
+    _ = @import("surface.zig");
+    _ = @import("tabs.zig");
     _ = @import("term/cell.zig");
     _ = @import("term/grid.zig");
     _ = @import("term/scrollback.zig");
@@ -475,6 +477,7 @@ test {
     _ = @import("backend/wl_egl.zig");
     _ = @import("backend/wl_dmabuf.zig");
     _ = @import("ui/menu.zig");
+    _ = @import("ui/tabbar.zig");
     _ = @import("pty.zig");
     _ = @import("session.zig");
     _ = @import("input/keyboard.zig");

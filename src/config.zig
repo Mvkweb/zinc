@@ -10,6 +10,9 @@ pub const CursorStyle = enum { block, underline, bar };
 /// Window decorations mode.
 pub const DecorationMode = enum { auto, none, csd, server };
 
+/// Tab bar visibility: auto shows it once a second tab exists.
+pub const TabBarMode = enum { auto, always, never };
+
 pub const Config = struct {
     // Terminal geometry.
     cols: u16 = 80,
@@ -23,6 +26,15 @@ pub const Config = struct {
     login_shell: bool = false,
     /// Inherit working directory from the last focused Zinc window for new windows.
     session_inherit_cwd: bool = false,
+    /// Ghostty-style tabs: multiple terminals per window. Off strips the
+    /// tab manager, tab bar and tab keybindings at compile time.
+    tabs: bool = true,
+    /// New tabs inherit the active tab's cwd (runtime tab-inherit-cwd).
+    tab_inherit_cwd: bool = true,
+    /// Confirm closing a tab/window while a command runs (runtime tab-close-confirm).
+    tab_close_confirm: bool = true,
+    /// Alt+1..9 jumps to tabs; off keeps Alt+digit for the shell (runtime tab-alt-digits).
+    tab_alt_digits: bool = true,
     /// Default initial window columns (overrideable via runtime config window-width or window-size).
     window_width: ?u16 = null,
     /// Default initial window rows (overrideable via runtime config window-height or window-size).
@@ -260,6 +272,7 @@ pub const minimal: Config = .{
     .ime = false,
     .scrollbar = false,
     .indium = false,
+    .tabs = false,
 };
 
 /// Active profile selected by `-Dminimal` / `-Dascii-only`.
