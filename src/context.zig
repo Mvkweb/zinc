@@ -116,9 +116,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         /// Cursor blink phase. Reset to visible on any parsed output.
         blink_visible: bool = true,
         blink_last_ms: i64 = 0,
-        /// Runtime blink switch (config file); the App mirrors its knob
-        /// here so idle ticks stop when nothing would visibly blink.
+        /// Runtime blink switch + base cursor style (config file); the App
+        /// mirrors its knobs here so idle ticks and DECRQSS/DECRQM queries
+        /// match the live configured appearance when no DECSCUSR is active.
         blink_enabled: bool = cfg.cursor_blink,
+        base_cursor_style: config_mod.CursorStyle = cfg.cursor_style,
         /// DECSET 25: cursor visibility.
         show_cursor: bool = true,
         /// Window focus + DECSET 1004 reporting.
@@ -143,6 +145,8 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         alt_saved_col: u16 = 0,
         alt_saved_row: u16 = 0,
         alt_saved_wrap: bool = false,
+        alt_saved_decscusr_style: ?config_mod.CursorStyle = null,
+        alt_saved_decscusr_blink: ?bool = null,
         prompt_start_row: ?u16 = null,
         prompt_input_row: ?u16 = null,
         prompt_input_col: ?u16 = null,
@@ -1286,6 +1290,8 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.alt_saved_col = self.cursor_col;
             self.alt_saved_row = self.cursor_row;
             self.alt_saved_wrap = self.pending_wrap;
+            self.alt_saved_decscusr_style = self.decscusr_style;
+            self.alt_saved_decscusr_blink = self.decscusr_blink;
             self.grid.swapAlt();
             self.alt_active = true;
             self.grid.clearScreen(.{});
@@ -1297,7 +1303,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.grid.markAllDirty();
         }
 
-        /// Back to the main screen, restoring the saved cursor.
+        /// Back to the main screen, restoring the saved cursor and pre-alt DECSCUSR.
         fn exitAlt(self: *Self) void {
             if (!self.alt_active) return;
             if (cfg.indium) self.indium.clear();
@@ -1306,6 +1312,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.cursor_col = @min(self.alt_saved_col, self.grid.cols -| 1);
             self.cursor_row = @min(self.alt_saved_row, self.grid.rows -| 1);
             self.pending_wrap = self.alt_saved_wrap and self.alt_saved_col < self.grid.cols and self.alt_saved_row < self.grid.rows;
+            // Ghostty-style per-screen isolation: restore whatever DECSCUSR
+            // (null = configured default, or shell shape) was active on the
+            // primary screen before the TUI entered.
+            self.decscusr_style = self.alt_saved_decscusr_style;
+            self.decscusr_blink = self.alt_saved_decscusr_blink;
             self.grid.view_offset = 0;
             self.grid.markAllDirty();
         }
@@ -1493,22 +1504,54 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             }
         }
 
+        /// Effective DECSCUSR code (1..6) from override or configured defaults.
+        pub fn decscusrCode(self: *const Self) u8 {
+            const style = self.decscusr_style orelse self.base_cursor_style;
+            const blink = self.decscusr_blink orelse self.blink_enabled;
+            const base: u8 = switch (style) {
+                .block => 2,
+                .underline => 4,
+                .bar => 6,
+            };
+            return if (blink) base - 1 else base;
+        }
+
+        /// Status code for DECRQM (`CSI ? Ps $ p`):
+        /// 0 = not recognized, 1 = set, 2 = reset, 4 = permanently reset.
+        fn decrqmStatus(self: *const Self, mode: u32) u8 {
+            return switch (mode) {
+                1 => if (self.decckm) 1 else 2,
+                7 => 1,
+                12 => if (self.decscusr_blink orelse self.blink_enabled) 1 else 2,
+                25 => if (self.show_cursor) 1 else 2,
+                47, 1047, 1049 => if (!cfg.alt_screen) 4 else if (self.alt_active) 1 else 2,
+                9 => if (!cfg.mouse) 4 else if (self.mouse_mode == .x10) 1 else 2,
+                1000 => if (!cfg.mouse) 4 else if (self.mouse_mode == .normal) 1 else 2,
+                1002 => if (!cfg.mouse) 4 else if (self.mouse_mode == .button_event) 1 else 2,
+                1003 => if (!cfg.mouse) 4 else if (self.mouse_mode == .any_event) 1 else 2,
+                1004 => if (self.focus_tracking) 1 else 2,
+                1006 => if (!cfg.mouse) 4 else if (self.mouse_sgr) 1 else 2,
+                2004 => if (self.bracketed_paste) 1 else 2,
+                else => 0,
+            };
+        }
+
         /// Could a query start at the ESC at `win[i]`? A superset of every
-        /// matcher in answerQueries (XTGETTCAP, OSC 10-12 `?`, DA1/DA2,
-        /// DSR 5n/6n, kitty `?u`), so a window with no candidate has
-        /// nothing to answer. Incomplete sequences at the end match no
-        /// matcher either; the overlap tail carries them to the next read.
+        /// matcher in answerQueries (XTGETTCAP, DECRQSS, OSC 10-12 `?`,
+        /// DA1/DA2, DSR 5n/6n, DECRQM `?Ps$p`, kitty `?u`), so a window with no
+        /// candidate has nothing to answer. Incomplete sequences at the end
+        /// match no matcher either; the overlap tail carries them to the next read.
         fn queryAt(win: []const u8, i: usize) bool {
             const r = win[i + 1 ..];
             if (r.len == 0) return false;
             switch (r[0]) {
-                'P' => return std.mem.startsWith(u8, r, "P+q"),
+                'P' => return std.mem.startsWith(u8, r, "P+q") or std.mem.startsWith(u8, r, "P$q"),
                 ']' => return r.len >= 5 and r[1] == '1' and r[2] >= '0' and r[2] <= '2' and r[3] == ';' and r[4] == '?',
                 '[' => {
                     if (std.mem.startsWith(u8, r, "[>c")) return true;
                     var j: usize = 1;
                     while (j < r.len and (r[j] == '?' or r[j] == ';' or (r[j] >= '0' and r[j] <= '9'))) : (j += 1) {}
-                    return j < r.len and (r[j] == 'c' or r[j] == 'n' or r[j] == 'u');
+                    return j < r.len and (r[j] == 'c' or r[j] == 'n' or r[j] == 'u' or (r[j] == '$' and j + 1 < r.len and r[j + 1] == 'p'));
                 },
                 else => return false,
             }
@@ -1588,6 +1631,45 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             const win = window[0 .. self.q_overlap_len + chunk.len];
 
             var replied = false;
+            // DECRQSS (`\x1bP$q<req>\x1b\\`): cursor style (` q`), scroll margins (`r`), or unsupported.
+            var qpos: usize = 0;
+            while (std.mem.indexOfPos(u8, win, qpos, "\x1bP$q")) |pos| {
+                const st = std.mem.indexOfPos(u8, win, pos + 4, "\x1b\\") orelse break;
+                const req = win[pos + 4 .. st];
+                if (std.mem.eql(u8, req, " q")) {
+                    var qbuf: [24]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&qbuf, "\x1bP1$r{d} q\x1b\\", .{self.decscusrCode()}) catch null;
+                    if (msg) |m| self.emit(m);
+                } else if (std.mem.eql(u8, req, "r")) {
+                    var qbuf: [32]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&qbuf, "\x1bP1$r{d};{d}r\x1b\\", .{ self.scroll_top + 1, self.scroll_bot + 1 }) catch null;
+                    if (msg) |m| self.emit(m);
+                } else {
+                    self.emit("\x1bP0$r\x1b\\");
+                }
+                replied = true;
+                qpos = st + 2;
+            }
+            // DECRQM (`\x1b[?Ps$p`): DEC private mode status.
+            var mpos: usize = 0;
+            while (std.mem.indexOfPos(u8, win, mpos, "\x1b[?")) |pos| {
+                var j = pos + 3;
+                var mode: u32 = 0;
+                var any_digit = false;
+                while (j < win.len and win[j] >= '0' and win[j] <= '9') : (j += 1) {
+                    any_digit = true;
+                    mode = mode *| 10 +| (win[j] - '0');
+                }
+                if (any_digit and j + 1 < win.len and win[j] == '$' and win[j + 1] == 'p') {
+                    var mbuf: [32]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&mbuf, "\x1b[?{d};{d}$y", .{ mode, self.decrqmStatus(mode) }) catch null;
+                    if (msg) |m| self.emit(m);
+                    replied = true;
+                    mpos = j + 2;
+                } else {
+                    mpos = pos + 3;
+                }
+            }
             // XTGETTCAP: one "unsupported" reply per query in the window.
             var rest = win;
             while (std.mem.indexOf(u8, rest, "\x1bP+q")) |pos| {
@@ -2354,6 +2436,8 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.mouse_sgr = false;
             self.decscusr_style = null;
             self.decscusr_blink = null;
+            self.alt_saved_decscusr_style = null;
+            self.alt_saved_decscusr_blink = null;
             self.utf8_carry_len = 0;
             self.scroll_top = 0;
             self.scroll_bot = self.grid.rows - 1;
@@ -3131,6 +3215,71 @@ test "decscusr cursor style override" {
     ctx.parse("\x1bc"); // RIS resets the override too
     try std.testing.expect(ctx.decscusr_style == null);
     try std.testing.expect(ctx.decscusr_blink == null);
+}
+
+test "leaving alternate screen restores pre-alt DECSCUSR override" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // Case 1: User configured default (override null) stays null after TUI exits.
+    ctx.parse("\x1b[?1049h");
+    ctx.parse("\x1b[5 q");
+    try std.testing.expectEqual(config_mod.CursorStyle.bar, ctx.decscusr_style.?);
+    try std.testing.expectEqual(true, ctx.decscusr_blink.?);
+    ctx.parse("\x1b[2 q"); // Helix/yazi steady block inside alt screen
+    ctx.parse("\x1b[?1049l");
+    try std.testing.expect(ctx.decscusr_style == null);
+    try std.testing.expect(ctx.decscusr_blink == null);
+
+    // Case 2: Shell set a DECSCUSR override before entering alt screen (e.g.
+    // fish vi-mode); exiting alt screen restores it instead of wiping to null.
+    ctx.parse("\x1b[4 q");
+    ctx.parse("\x1b[?1049h");
+    ctx.parse("\x1b[2 q");
+    ctx.parse("\x1b[?1049l");
+    try std.testing.expectEqual(config_mod.CursorStyle.underline, ctx.decscusr_style.?);
+    try std.testing.expectEqual(false, ctx.decscusr_blink.?);
+
+    // Case 3: Stray ?1049l while on the primary screen is a no-op and must not
+    // wipe active shell cursor state.
+    ctx.parse("\x1b[?1049l");
+    try std.testing.expectEqual(config_mod.CursorStyle.underline, ctx.decscusr_style.?);
+    try std.testing.expectEqual(false, ctx.decscusr_blink.?);
+}
+
+test "answerQueries replies DECRQSS and DECRQM for cursor shape/blink" {
+    var ctx = try Context(.{ .cursor_style = .bar, .cursor_blink = false }).init(std.testing.allocator);
+    defer ctx.deinit();
+    const Sink = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        fn cb(user: ?*anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            const n = @min(data.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], data[0..n]);
+            self.len += n;
+        }
+    };
+    var sink = Sink{};
+    ctx.onWrite(Sink.cb, &sink);
+
+    // Runtime defaults synced from App: steady bar -> 6 q, blink off -> 12;2$y.
+    ctx.answerQueries("\x1bP$q q\x1b\\\x1b[?12$p\x1b[?2026$p\x1b[c");
+    try std.testing.expectEqualStrings("\x1bP1$r6 q\x1b\\\x1b[?12;2$y\x1b[?2026;0$y\x1b[?1;2c", sink.buf[0..sink.len]);
+
+    // Split DECRQSS across chunks and DECSCUSR override updates reply.
+    sink.len = 0;
+    ctx.base_cursor_style = .underline;
+    ctx.blink_enabled = true;
+    ctx.answerQueries("\x1bP$q q");
+    ctx.answerQueries("\x1b\\");
+    try std.testing.expectEqualStrings("\x1bP1$r3 q\x1b\\", sink.buf[0..sink.len]);
+
+    // Unknown DECRQSS responds invalid (`0$r`), DECSCUSR override wins over base.
+    sink.len = 0;
+    ctx.parse("\x1b[2 q");
+    ctx.answerQueries("\x1bP$q q\x1b\\\x1bP$qm\x1b\\");
+    try std.testing.expectEqualStrings("\x1bP1$r2 q\x1b\\\x1bP0$r\x1b\\", sink.buf[0..sink.len]);
 }
 
 test "su/sd scroll the scroll region, cursor stays" {

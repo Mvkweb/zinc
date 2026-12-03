@@ -997,6 +997,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .dir_open_mod = runtime_cfg.dir_open_mod orelse cfg.dir_open_mod,
             };
             self.ctx.blink_enabled = self.cursor_blink;
+            self.ctx.base_cursor_style = self.cursor_style;
             const init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
             const init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
             if (init_cols != self.ctx.grid.cols or init_rows != self.ctx.grid.rows) {
@@ -2659,6 +2660,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (entry) |color| ctx.setBasePalette(@intCast(i), color);
             }
             ctx.blink_enabled = self.cursor_blink;
+            ctx.base_cursor_style = self.cursor_style;
             ctx.cell_w_px = @intCast(@max(1, self.cell_w));
             ctx.cell_h_px = @intCast(@max(1, self.cell_h));
         }
@@ -4497,6 +4499,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.cursor_blink = self.runtime_cfg.cursor_blink orelse cfg.cursor_blink;
             for (self.tabs.items.items) |s| {
                 s.ctx.blink_enabled = self.cursor_blink;
+                s.ctx.base_cursor_style = self.cursor_style;
             }
             self.cursor_thick_px = self.runtime_cfg.cursor_thick_px orelse cfg.cursor_thick_px;
             self.selection_single_cell = self.runtime_cfg.selection_single_cell orelse cfg.selection_single_cell;
