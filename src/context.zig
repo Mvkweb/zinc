@@ -1299,6 +1299,12 @@ pub fn Context(comptime cfg: config_mod.Config) type {
 
         /// Back to the main screen, restoring the saved cursor.
         fn exitAlt(self: *Self) void {
+            // TUI apps restore their own cursor shape just before leaving
+            // (yazi/Helix emit CSI 2 SP q = steady block). That is not the
+            // user's configured cursor, so drop the override and let the
+            // shell get cursor-style/cursor-blink back.
+            self.decscusr_style = null;
+            self.decscusr_blink = null;
             if (!self.alt_active) return;
             if (cfg.indium) self.indium.clear();
             self.grid.swapAlt();
@@ -3129,6 +3135,30 @@ test "decscusr cursor style override" {
     ctx.parse("\x1b[1 q");
     try std.testing.expect(ctx.decscusr_style != null);
     ctx.parse("\x1bc"); // RIS resets the override too
+    try std.testing.expect(ctx.decscusr_style == null);
+    try std.testing.expect(ctx.decscusr_blink == null);
+}
+
+test "leaving alternate screen clears DECSCUSR override" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    ctx.parse("\x1b[?1049h");
+    ctx.parse("\x1b[5 q"); // nvim/yazi style override inside the TUI
+    try std.testing.expectEqual(config_mod.CursorStyle.bar, ctx.decscusr_style.?);
+    try std.testing.expectEqual(true, ctx.decscusr_blink.?);
+
+    // yazi and Helix restore a steady block just before exiting the alt
+    // screen. It must not stick after the shell is back.
+    ctx.parse("\x1b[2 q");
+    ctx.parse("\x1b[?1049l");
+    try std.testing.expect(ctx.decscusr_style == null);
+    try std.testing.expect(ctx.decscusr_blink == null);
+
+    // Same for apps that exit the alt screen without a matching entry
+    // (e.g. when alt_screen is disabled in config).
+    ctx.parse("\x1b[3 q");
+    ctx.parse("\x1b[?1049l");
     try std.testing.expect(ctx.decscusr_style == null);
     try std.testing.expect(ctx.decscusr_blink == null);
 }
