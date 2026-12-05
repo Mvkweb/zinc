@@ -139,7 +139,7 @@ extern fn tcgetpgrp(fd: c_int) c_int;
 /// SIGHUP the shell, give it a brief grace to exit, then SIGKILL. Reaps the
 /// child so closing tabs never accumulates zombies (the single-window path
 /// used to leave reaping to process exit).
-fn terminateChild(pid: i32) void {
+pub fn terminateChild(pid: i32) void {
     if (pid <= 0) return;
     _ = linux.kill(pid, .HUP);
     var tries: u32 = 0;
