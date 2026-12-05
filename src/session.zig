@@ -173,11 +173,11 @@ test "isDir checks directory existence" {
 
 test "publish and read roundtrip with live process" {
     const pid: i32 = @intCast(linux.getpid());
-    publish(pid, "/mnt/data/dev/zinc");
+    publish(pid, "/tmp");
     var buf: CwdBuf = undefined;
     const res = read(&buf);
     try std.testing.expect(res != null);
-    try std.testing.expectEqualStrings("/mnt/data/dev/zinc", res.?);
+    try std.testing.expectEqualStrings("/tmp", res.?);
 }
 
 test "read ignores record from nonexistent pid" {

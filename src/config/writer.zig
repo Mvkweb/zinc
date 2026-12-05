@@ -140,7 +140,10 @@ fn writeAtomic(dir_path: [:0]const u8, content: []const u8) !void {
     const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}/config.tmp", .{dir_path}, 0);
     var cfg_buf: [512:0]u8 = undefined;
     const cfg_path = try std.mem.printSentinel(&cfg_buf, "{s}/config", .{dir_path}, 0);
+    try writeAtomicPath(cfg_path, tmp_path, content);
+}
 
+fn writeAtomicPath(cfg_path: [:0]const u8, tmp_path: [:0]const u8, content: []const u8) !void {
     const wrc = linux.open(tmp_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
     if (linux.errno(wrc) != .SUCCESS) return error.WriteFailed;
     const wfd: i32 = @intCast(wrc);
@@ -164,24 +167,15 @@ fn writeAtomic(dir_path: [:0]const u8, content: []const u8) !void {
     }
 }
 
-pub fn applyEdits(gpa: std.mem.Allocator, edits: []const ConfigEdit) !void {
-    if (edits.len == 0) return;
-    var dir_buf: [512:0]u8 = undefined;
-    const dir_path = loader.resolveDir(&dir_buf) orelse return error.NoConfigDir;
-    try applyEditsAt(gpa, dir_path, edits);
+fn filePath(path: []const u8, buf: *[512:0]u8) ?[:0]const u8 {
+    const p = std.mem.trim(u8, path, " \t\r\n");
+    if (p.len == 0 or p.len >= buf.len) return null;
+    return std.mem.printSentinel(buf, "{s}", .{p}, 0) catch null;
 }
 
-pub fn applyEditsAt(gpa: std.mem.Allocator, dir_path: [:0]const u8, edits: []const ConfigEdit) !void {
-    if (edits.len == 0) return;
-    ensureDir(dir_path);
-
-    var cfg_buf: [512:0]u8 = undefined;
-    const cfg_path = try std.mem.printSentinel(&cfg_buf, "{s}/config", .{dir_path}, 0);
-
+fn readFile(gpa: std.mem.Allocator, path: [:0]const u8) std.ArrayList(u8) {
     var file_buf = std.ArrayList(u8).empty;
-    defer file_buf.deinit(gpa);
-
-    const rrc = linux.open(cfg_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const rrc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rrc) == .SUCCESS) {
         const rfd: i32 = @intCast(rrc);
         defer _ = linux.close(rfd);
@@ -191,9 +185,45 @@ pub fn applyEditsAt(gpa: std.mem.Allocator, dir_path: [:0]const u8, edits: []con
             const err = linux.errno(n);
             if (err == .INTR) continue;
             if (err != .SUCCESS or n == 0) break;
-            try file_buf.appendSlice(gpa, chunk[0..n]);
+            file_buf.appendSlice(gpa, chunk[0..n]) catch break;
         }
     }
+    return file_buf;
+}
+
+pub fn applyEdits(gpa: std.mem.Allocator, edits: []const ConfigEdit) !void {
+    if (edits.len == 0) return;
+    var dir_buf: [512:0]u8 = undefined;
+    const dir_path = loader.resolveDir(&dir_buf) orelse return error.NoConfigDir;
+    try applyEditsAt(gpa, dir_path, edits);
+}
+
+/// Apply edits to an explicit `-c FILE` config. The temporary file is a
+/// sibling so the rename stays atomic inside the watched directory.
+pub fn applyEditsFile(gpa: std.mem.Allocator, path: []const u8, edits: []const ConfigEdit) !void {
+    if (edits.len == 0) return;
+    var path_buf: [512:0]u8 = undefined;
+    const cfg_path = filePath(path, &path_buf) orelse return error.NoConfigFile;
+    var tmp_buf: [520:0]u8 = undefined;
+    const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}.tmp", .{cfg_path}, 0);
+
+    var file_buf = readFile(gpa, cfg_path);
+    defer file_buf.deinit(gpa);
+    const base_src = if (file_buf.items.len > 0) file_buf.items else loader.DEFAULT_CONFIG_TEMPLATE;
+    const updated = try updateContent(gpa, base_src, edits);
+    defer gpa.free(updated);
+    try writeAtomicPath(cfg_path, tmp_path, updated);
+}
+
+pub fn applyEditsAt(gpa: std.mem.Allocator, dir_path: [:0]const u8, edits: []const ConfigEdit) !void {
+    if (edits.len == 0) return;
+    ensureDir(dir_path);
+
+    var cfg_buf: [512:0]u8 = undefined;
+    const cfg_path = try std.mem.printSentinel(&cfg_buf, "{s}/config", .{dir_path}, 0);
+
+    var file_buf = readFile(gpa, cfg_path);
+    defer file_buf.deinit(gpa);
 
     const base_src = if (file_buf.items.len > 0) file_buf.items else loader.DEFAULT_CONFIG_TEMPLATE;
     const updated = try updateContent(gpa, base_src, edits);
@@ -205,6 +235,14 @@ pub fn restoreDefaults() !void {
     var dir_buf: [512:0]u8 = undefined;
     const dir_path = loader.resolveDir(&dir_buf) orelse return error.NoConfigDir;
     try restoreDefaultsAt(dir_path);
+}
+
+pub fn restoreDefaultsFile(path: []const u8) !void {
+    var path_buf: [512:0]u8 = undefined;
+    const cfg_path = filePath(path, &path_buf) orelse return error.NoConfigFile;
+    var tmp_buf: [520:0]u8 = undefined;
+    const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}.tmp", .{cfg_path}, 0);
+    try writeAtomicPath(cfg_path, tmp_path, loader.DEFAULT_CONFIG_TEMPLATE);
 }
 
 pub fn restoreDefaultsAt(dir_path: [:0]const u8) !void {

@@ -44,7 +44,8 @@ A list of what zinc does.
 
 ## Sessions
 
-* **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` to start in an explicit directory instead.
+* **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` (or `-D /path`) to start in an explicit directory instead.
+* **Command-line options.** `zinc [OPTIONS...] command [ARGS...]` runs a command in the first tab instead of the shell. `-c` loads an explicit config file, `-o key=value` overrides a setting for one run, `-C` validates the config and exits, and `-H` keeps the window open after the child exits. `-f` sets the font, `-t` the `TERM` value, `-T` the title, `-a` the app ID, and `-L` starts a login shell. `-m` and `-F` start maximized or fullscreen, and `-W`/`-w` set the initial size in character cells or pixels.
 
 ## Scrollback and reflow
 
@@ -59,7 +60,7 @@ A list of what zinc does.
 
 ## Configuration
 
-* **Config file.** Settings live in `~/.config/zinc/config` with simple `key = value` lines. Zinc creates it on first launch.
-* **Live reload.** Saving the config applies colors, cursor, animation, padding, font size and text rendering right away. Shell, font family and decorations need a new window.
+* **Config file.** Settings live in `~/.config/zinc/config` with simple `key = value` lines. Zinc creates it on first launch. `zinc -c PATH` reads another file, and `zinc -o key=value` applies a one-run override without touching the file.
+* **Live reload.** Saving the config applies colors, cursor, animation, padding, font size and text rendering right away. Shell, font family and decorations need a new window. The watcher follows `-c` and re-applies `-o` overrides after every reload.
 * **Color palette.** All 256 indexed colors are configurable, in foot (`regular0-7`/`bright0-7`), kitty (`color0-255`) or Ghostty (`palette = N=#rrggbb`) spelling, so existing theme files and generators work as-is. Unset entries keep the built-in foot palette. Apps can recolor at runtime (OSC 4/10/11/12) and reset back to your configured colors (OSC 104/110/111/112, RIS).
 * **Install and uninstall.** `zig build -Doptimize=ReleaseSafe --prefix ~/.local` installs it. `zig build uninstall --prefix ~/.local` removes it.
