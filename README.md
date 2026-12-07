@@ -252,7 +252,7 @@ nix run github:Mvkweb/zinc
 nix profile add github:Mvkweb/zinc 
 ```
 
-If you wanna do this the declarative way, go read the nix docs
+See more in [Nix docs](nix/README.md).
 
 ### From source
 
