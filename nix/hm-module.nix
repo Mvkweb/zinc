@@ -1,5 +1,9 @@
-self: { config, lib, pkgs, ... }:
-let 
+self: {
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
   inherit (lib) mkEnableOption mkIf mkOption types;
   cfg = config.programs.zinc;
 

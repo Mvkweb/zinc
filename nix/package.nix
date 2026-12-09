@@ -13,8 +13,10 @@
   # Schema version of the config template, read from the Zig source so that
   # the Home Manager module can never drift from it.
   configVersion = builtins.fromJSON (builtins.elemAt (builtins.elemAt (
-    builtins.split "CURRENT_CONFIG_VERSION: u32 = ([0-9]+);" (builtins.readFile ../src/config/loader.zig)
-  ) 1) 0);
+      builtins.split "CURRENT_CONFIG_VERSION: u32 = ([0-9]+);" (builtins.readFile ../src/config/loader.zig)
+    )
+    1)
+  0);
 in
   stdenv.mkDerivation {
     pname = "zinc";
