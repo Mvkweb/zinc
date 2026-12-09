@@ -3,14 +3,15 @@
 
 usage: zinc-merge.py <config-path> <spec.json>
 
-spec.json: {"version": int|null, "settings": [{"key": str, "values": [str], "list": bool}]}
+spec.json: {"settings": [{"key": str, "values": [str], "list": bool}]}
 
 - A key declared in Nix replaces its active line in place (comments, ordering and
   every key Nix does not mention are untouched). Missing keys are appended.
 - List keys (palette) match entries by index, so `palette = 3=#..` only replaces
   entry 3.
 - An old symlink (from the immutable mode) is turned into a regular file first.
-- `config-version` is only written when the file is created.
+- If the file does not exist yet nothing is created: zinc writes its full commented
+  template on first launch, and the next run merges into that.
 """
 import json
 import os
@@ -32,14 +33,21 @@ def active(line):
     return (m.group(1), m.group(2)) if m else None
 
 
+def parse_index(s):
+    """Palette index as zinc reads it: decimal (leading zeros ok) or 0x/0o/0b."""
+    s = s.strip().lower()
+    try:
+        return int(s, 0) if s[:2] in ("0x", "0o", "0b") else int(s, 10)
+    except ValueError:
+        return None
+
+
 def entry_id(v):
-    """Identity of a list entry: the index before `=` (decimal/0x), else the text."""
+    """Identity of a list entry: the numeric index before `=`, else the text."""
     if "=" in v:
         head = v.split("=", 1)[0].strip()
-        try:
-            return str(int(head, 0))
-        except ValueError:
-            return head
+        n = parse_index(head)
+        return str(n) if n is not None else head
     return v.strip()
 
 
@@ -66,14 +74,15 @@ def main():
             f.write(data)
         os.chmod(path, 0o644)
 
-    if os.path.exists(path):
-        with open(path) as f:
-            original = f.read()
-    else:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        original = "# Zinc configuration (keys declared in Home Manager are kept in sync)\n"
-        if spec.get("version"):
-            original += "config-version = %d\n" % spec["version"]
+    if not os.path.exists(path):
+        print(
+            "zinc: %s does not exist yet. Launch zinc once to generate it, "
+            "then run home-manager switch again to apply your settings." % path,
+            file=sys.stderr,
+        )
+        return
+    with open(path) as f:
+        original = f.read()
 
     lines = original.splitlines()
 

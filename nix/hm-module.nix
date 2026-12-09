@@ -27,7 +27,6 @@ let
 
   # Mutable mode: Only the declared keys are passed; a script merges them into the actual file.
   spec = pkgs.writeText "zinc-hm-spec.json" (builtins.toJSON {
-    inherit version;
     settings =
       lib.mapAttrsToList (k: v: {
         key = k;
@@ -67,13 +66,19 @@ in {
       type = types.bool;
       default = true;
       description = ''
-        true: `~/.config/zinc/config` is a normal, editable file (Settings GUI,
-        “Open config,” your editor). Each `home-manager switch` only rewrites
+        true: `~/.config/zinc/config` is a normal, editable file (settings GUI,
+        "Open config", your editor). Each `home-manager switch` only rewrites
         the keys you declare in `settings`; the rest of the file remains untouched.
         Removing a key from `settings` does not delete it from the file.
+        The file must already exist: launch zinc once to generate it.
 
-        false: The file is a read-only symlink to the store (fully declarative).
-        Zinc cannot modify it from its GUI.
+        false: the file is a symlink to the Nix store (fully declarative).
+        Saving from zinc's settings GUI replaces that symlink with a regular
+        file, and the next `home-manager switch` then fails because it would
+        clobber it. Avoid saving from the GUI in this mode, or set
+        `home-manager.backupFileExtension`. Switching from `true` to `false`
+        hits the same error while a regular file is in place: delete or back
+        it up first.
       '';
     };
   };

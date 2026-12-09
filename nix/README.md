@@ -127,21 +127,41 @@ Zinc's settings GUI (`Ctrl+,`), "Open config" and your editor keep working.
 On each `home-manager switch`, only the keys you declare in `settings` are
 written; everything else in the file is left as is, including comments and
 ordering.
- 
+
+- **Launch Zinc once first.** Zinc writes its full commented reference config
+  when the file is missing. The module does not create the file, so on a fresh
+  install the first `switch` only prints a reminder; launch Zinc, then run
+  `switch` again.
 - A declared key replaces its existing line, or is appended if it is missing.
-- `palette` entries are matched by index (`0x1` and `1` are the same entry).
+- `palette` entries are matched by index (`0x1`, `01` and `1` are the same
+  entry). Zinc also accepts `colorN` / `regularN` / `brightN` for the same
+  colors; the module does not match those, so if the file already sets an
+  index that way and you declare it via `palette`, both lines stay and the one
+  parsed last wins. Use the same spelling in the file and in `settings`.
 - If nothing changed, the file is not rewritten, so Zinc does not reload.
 - Declared keys win: if you change one in the GUI, the next `switch` puts the
   Nix value back. Keys you do **not** declare are never touched.
 - Removing a key from `settings` does not delete it from the file.
-- `config-version` is only written when the file is first created.
 - Requires `python3` at activation time (pulled in automatically).
- 
-**`mutable = false`.** The file is a read-only symlink into the Nix store,
-fully declarative and reproducible. Zinc cannot save settings from its GUI.
- 
+
+**`mutable = false`.** The file is a symlink into the Nix store: fully
+declarative and reproducible. The module writes `config-version` for the
+installed package, so Zinc does not drop a `config.new` next to it.
+
+> **Do not save from Zinc's settings GUI in this mode.** The GUI saves by
+> writing `config.tmp` and renaming it over `config`, which replaces the
+> symlink with a regular file. The save works, but the next
+> `home-manager switch` fails because it would clobber that file. Either avoid
+> saving from the GUI, or set `home-manager.backupFileExtension` so Home
+> Manager backs the file up and relinks it.
+
+**Switching from `true` to `false`:** a regular file is already in place, so
+the first `switch` fails with a "would be clobbered" error. Move or delete
+`~/.config/zinc/config` (or set `home-manager.backupFileExtension`) and switch
+again.
+
 ### Validating
- 
+
 Zinc ignores keys it does not know, so a typo such as `cursor-stlye` is silent.
 Compare against the generated reference (`~/.config/zinc/config`, or
 `config.new` after an update) if a setting does not seem to apply.
