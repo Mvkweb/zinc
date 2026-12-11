@@ -56,6 +56,9 @@
       };
     });
 
+    homeManagerModules.default = import ./nix/hm-module.nix self;
+    homeManagerModules.zinc = self.homeManagerModules.default;
+
     overlays = {
       default = final: prev: {
         zinc = self.packages.${prev.stdenv.hostPlatform.system}.zinc;
