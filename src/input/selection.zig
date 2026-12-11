@@ -40,6 +40,51 @@ pub const Span = struct {
     end_row: u16,
 };
 
+/// Cells from each edge that count as the autoscroll zone. Three
+/// cells of slack make the zone easy to hit without a pixel-exact
+/// drag to the last row.
+pub const EDGE_ZONE_CELLS: f32 = 3.0;
+/// Hard cap on the accelerated edge rate, rows per second.
+pub const EDGE_MAX_RATE: f32 = 160.0;
+
+/// Autoscroll request from a pointer held near the top or bottom
+/// edge during a selection drag. `dir` is the viewport delta sign:
+/// +1 scrolls up into scrollback, -1 scrolls down toward live.
+/// `rate` is the distance-based rows per second before the hold-time
+/// acceleration applied in `edgeTick`.
+pub const EdgeScroll = struct {
+    dir: i32,
+    rate: f32,
+};
+
+/// Edge zone for a fractional pointer row (cell 0 spans [0, 1)). The
+/// top `EDGE_ZONE_CELLS` rows and everything above them scroll up,
+/// the bottom rows and everything below them scroll down. On short
+/// grids the zones meet at the midpoint instead of overlapping.
+/// The rate grows with depth into the zone (0 at the inner boundary,
+/// larger toward and past the grid edge) and caps out, so brushing
+/// the zone scrolls gently and pushing to the window edge scrolls
+/// fast. Rows in between return null.
+pub fn edgeScrollAt(row_f: f32, rows: u16) ?EdgeScroll {
+    if (rows == 0) return null;
+    const rows_f: f32 = @floatFromInt(rows);
+    const mid = rows_f * 0.5;
+    const top_end = @min(EDGE_ZONE_CELLS, mid);
+    const bot_start = @max(rows_f - EDGE_ZONE_CELLS, mid);
+    const base: f32 = 14.0;
+    const per_cell: f32 = 16.0;
+    const max_rate: f32 = 80.0;
+    if (row_f < top_end) {
+        const depth = @max(0.0, top_end - row_f);
+        return .{ .dir = 1, .rate = @min(max_rate, base + per_cell * depth) };
+    }
+    if (row_f >= bot_start) {
+        const depth = @max(0.0, row_f - bot_start);
+        return .{ .dir = -1, .rate = @min(max_rate, base + per_cell * depth) };
+    }
+    return null;
+}
+
 /// Drag row under a gliding viewport: the pointer addresses painted
 /// content (interpolated offset) while grid mapping reads live
 /// truth. Shift the viewport row by the lag so downstream logic
@@ -161,6 +206,21 @@ pub const Selection = struct {
     /// / takeExtendRows below): the shown offset already consumed.
     extend_base: f32 = 0,
 
+    /// True once a motion-driven update extended this drag past its
+    /// press. Edge autoscroll requires it: a stationary press or a
+    /// double-click parked in an edge cell must not scroll the view
+    /// out from under the click between presses.
+    drag_moved: bool = false,
+    /// Edge-autoscroll timing: direction, fractional rows owed, the
+    /// last tick timestamp, and the zone-entry timestamp the hold
+    /// acceleration ramps from. Reset whenever the pointer leaves
+    /// the edge zone or the drag ends.
+    edge_dir: i32 = 0,
+    edge_accum: f32 = 0,
+    edge_last_ms: i64 = 0,
+    edge_since_ms: i64 = 0,
+    edge_timing: bool = false,
+
     /// Viewport row -> absolute (stable across scrolls by construction:
     /// live row r sits at sb_len + r, scrollback row i at i, and both
     /// survive scrollUp/rotation; only cap eviction drifts, clamped).
@@ -279,6 +339,7 @@ pub const Selection = struct {
     }
 
     pub fn update(self: *Selection, col: u16, row: u16) void {
+        self.drag_moved = true;
         self.focus_col = col;
         self.focus_row = row;
     }
@@ -314,7 +375,63 @@ pub const Selection = struct {
         self.focus_row = @intCast(@max(lo, @min(hi, next)));
     }
 
+    /// Drop edge-autoscroll timing (zone exit, drag end, clear).
+    pub fn resetEdge(self: *Selection) void {
+        self.edge_dir = 0;
+        self.edge_accum = 0;
+        self.edge_last_ms = 0;
+        self.edge_since_ms = 0;
+        self.edge_timing = false;
+    }
+
+    /// One edge-autoscroll tick for a drag parked in an edge zone.
+    /// The first tick in a direction only arms the clock; later ticks
+    /// convert elapsed time at the edge rate into whole viewport
+    /// rows (signed like a `scrollView` delta, +1 = up into history).
+    /// The rate accelerates with hold time: it doubles over the
+    /// first four seconds in the zone, capped at `EDGE_MAX_RATE`, so
+    /// a short hold stays precise and a long hold crosses history
+    /// fast. Returns 0 while accumulating, at the scroll limit in
+    /// the edge direction, before any drag motion, or when inactive.
+    /// Per-tick elapsed time clamps to 100ms so a stalled frame loop
+    /// (hidden window) cannot jump on resume, however long the hold.
+    pub fn edgeTick(self: *Selection, now_ms: i64, edge: EdgeScroll, can_up: bool, can_down: bool) i32 {
+        if (!self.active or !self.drag_moved or edge.dir == 0) {
+            self.resetEdge();
+            return 0;
+        }
+        if ((edge.dir > 0 and !can_up) or (edge.dir < 0 and !can_down)) {
+            self.resetEdge();
+            return 0;
+        }
+        if (!self.edge_timing or self.edge_dir != edge.dir) {
+            self.edge_timing = true;
+            self.edge_dir = edge.dir;
+            self.edge_last_ms = now_ms;
+            self.edge_since_ms = now_ms;
+            self.edge_accum = 0;
+            return 0;
+        }
+        const dt_ms = now_ms - self.edge_last_ms;
+        if (dt_ms <= 0) {
+            self.edge_last_ms = now_ms;
+            return 0;
+        }
+        self.edge_last_ms = now_ms;
+        const dt: f32 = @min(@as(f32, @floatFromInt(dt_ms)), 100.0);
+        // Hold-time acceleration: +25% per second held, doubled at
+        // 4s (held time itself is not clamped by the dt clamp above).
+        const held_s: f32 = @min(@as(f32, @floatFromInt(@max(now_ms - self.edge_since_ms, 0))) / 1000.0, 4.0);
+        const rate = @min(EDGE_MAX_RATE, edge.rate * (1.0 + held_s * 0.25));
+        self.edge_accum += rate * (dt / 1000.0);
+        const whole: i32 = @intFromFloat(@trunc(self.edge_accum));
+        if (whole == 0) return 0;
+        self.edge_accum -= @floatFromInt(whole);
+        return edge.dir * whole;
+    }
+
     pub fn updateWordDrag(self: *Selection, grid: anytype, col: u16, row: u16) void {
+        self.drag_moved = true;
         const span = Selection.spanToAbs(grid, findWordSpan(grid, col, row));
         if (span.end_row > self.init_end_row or (span.end_row == self.init_end_row and span.end_col >= self.init_end_col)) {
             self.anchor_col = self.init_start_col;
@@ -335,6 +452,7 @@ pub const Selection = struct {
     }
 
     pub fn updateLineDrag(self: *Selection, grid: anytype, row: u16) void {
+        self.drag_moved = true;
         const span = Selection.spanToAbs(grid, findLineSpan(grid, row));
         if (span.end_row >= self.init_end_row) {
             self.anchor_col = self.init_start_col;
@@ -357,6 +475,7 @@ pub const Selection = struct {
     pub fn clear(self: *Selection) void {
         self.active = false;
         self.mode = .cell;
+        self.resetEdge();
     }
 
     /// True when this selection is an un-dragged single cell in cell mode.
@@ -878,4 +997,100 @@ test "column selection keeps newlines even across wrapped rows" {
     const col_text = try col_sel.extract(std.testing.allocator, &g) orelse return error.Fail;
     defer std.testing.allocator.free(col_text);
     try std.testing.expectEqualStrings("abcd\nklmn", col_text);
+}
+
+test "edgeScrollAt zones and rates" {
+    // No grid, no zone. On 24 rows the zones are the top/bottom 3
+    // cells, so the inner boundaries at rows 3 and 21 are outside.
+    try std.testing.expect(edgeScrollAt(0, 0) == null);
+    try std.testing.expect(edgeScrollAt(3.0, 24) == null);
+    try std.testing.expect(edgeScrollAt(12.0, 24) == null);
+    try std.testing.expect(edgeScrollAt(20.5, 24) == null);
+    // Top zone scrolls up (+1); rate grows with depth into the zone.
+    const top_light = edgeScrollAt(2.5, 24).?;
+    try std.testing.expectEqual(@as(i32, 1), top_light.dir);
+    try std.testing.expectEqual(@as(f32, 22), top_light.rate);
+    try std.testing.expectEqual(@as(f32, 30), edgeScrollAt(2.0, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 46), edgeScrollAt(1.0, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 62), edgeScrollAt(0.0, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 78), edgeScrollAt(-1.0, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 80), edgeScrollAt(-3.0, 24).?.rate); // capped
+    // Bottom zone scrolls down (-1), mirrored.
+    const bot_light = edgeScrollAt(21.0, 24).?;
+    try std.testing.expectEqual(@as(i32, -1), bot_light.dir);
+    try std.testing.expectEqual(@as(f32, 14), bot_light.rate);
+    try std.testing.expectEqual(@as(f32, 22), edgeScrollAt(21.5, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 46), edgeScrollAt(23.0, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 62), edgeScrollAt(24.0, 24).?.rate);
+    try std.testing.expectEqual(@as(f32, 80), edgeScrollAt(27.0, 24).?.rate); // capped
+    // Short grids split at the midpoint instead of overlapping zones.
+    try std.testing.expectEqual(@as(i32, 1), edgeScrollAt(1.5, 4).?.dir);
+    try std.testing.expectEqual(@as(i32, -1), edgeScrollAt(2.5, 4).?.dir);
+    try std.testing.expectEqual(@as(i32, 1), edgeScrollAt(0.25, 1).?.dir);
+    try std.testing.expectEqual(@as(f32, 18), edgeScrollAt(0.25, 1).?.rate);
+    try std.testing.expectEqual(@as(i32, -1), edgeScrollAt(0.75, 1).?.dir);
+}
+
+test "edgeTick arms, accumulates, and mirrors" {
+    var s = Selection{};
+    const up = EdgeScroll{ .dir = 1, .rate = 16 };
+    const down = EdgeScroll{ .dir = -1, .rate = 16 };
+    // Stationary press: no drag motion yet, never arms or scrolls.
+    s.begin(0, 10);
+    try std.testing.expect(!s.drag_moved);
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1000, up, true, true));
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(5000, up, true, true));
+    try std.testing.expect(!s.edge_timing);
+    // Drag motion arms it. First tick in a direction only latches time.
+    s.update(0, 9);
+    try std.testing.expect(s.drag_moved);
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1000, up, true, true));
+    try std.testing.expect(s.edge_timing);
+    // 61ms held at an accelerating ~16.2 rows/s is still under a row.
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1061, up, true, true));
+    // One more millisecond crosses the whole row.
+    try std.testing.expectEqual(@as(i32, 1), s.edgeTick(1062, up, true, true));
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1062, up, true, true));
+    // Direction flip re-arms instead of paying out stale credit.
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1070, down, true, true));
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1131, down, true, true));
+    try std.testing.expectEqual(@as(i32, -1), s.edgeTick(1132, down, true, true));
+    // At the scroll limit nothing scrolls and the timing resets.
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1200, down, true, false));
+    try std.testing.expect(!s.edge_timing);
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(1200, up, false, true));
+    try std.testing.expect(!s.edge_timing);
+    // Hold acceleration doubles the rate by 4s, but the per-tick
+    // elapsed clamp still caps a stalled loop: a 5s gap pays one
+    // clamped 100ms step at the doubled rate (3 rows, not 64).
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(2000, up, true, true));
+    try std.testing.expectEqual(@as(i32, 3), s.edgeTick(7000, up, true, true));
+    // Clearing the selection disarms everything.
+    s.clear();
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(7100, up, true, true));
+    try std.testing.expect(!s.edge_timing);
+    // The accelerated rate caps at EDGE_MAX_RATE however large the
+    // distance rate is: 100ms at the cap pays exactly 16 rows.
+    const huge = EdgeScroll{ .dir = 1, .rate = 1000 };
+    s.begin(0, 10);
+    s.update(0, 9);
+    try std.testing.expectEqual(@as(i32, 0), s.edgeTick(10000, huge, true, true));
+    try std.testing.expectEqual(@as(i32, 16), s.edgeTick(10100, huge, true, true));
+}
+
+test "word and line drags count as drag motion for edge scroll" {
+    const grid_mod = @import("../term/grid.zig");
+    const G = grid_mod.Grid(.{});
+    var g = try G.init(std.testing.allocator, 10, 3);
+    defer g.deinit();
+    for ("alpha beta", 0..) |ch, i| g.at(@intCast(i), 0).setRune(ch);
+    var s = Selection{};
+    s.beginWord(findWordSpan(&g, 1, 0));
+    try std.testing.expect(!s.drag_moved);
+    s.updateWordDrag(&g, 7, 0);
+    try std.testing.expect(s.drag_moved);
+    s.beginLine(findLineSpan(&g, 0));
+    try std.testing.expect(!s.drag_moved);
+    s.updateLineDrag(&g, 1);
+    try std.testing.expect(s.drag_moved);
 }
