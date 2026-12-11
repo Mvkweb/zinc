@@ -4698,7 +4698,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const e = self.flow.viewEff(sb);
                 const top: u16 = @intCast(@min(sb - e, 65535));
                 const bottom: u16 = @intCast(@min(sb - e + self.ctx.grid.rows - 1, 65535));
-                if (self.sel.takeExtendRows(self.flow.shown_off, top, bottom)) self.needs_render = true;
+                if (self.sel.takeExtendRows(self.flow.shown_off, top, bottom)) {
+                    self.refreshWordLineDrag();
+                    self.needs_render = true;
+                }
             }
             // Overlay-change detection: selection/find/hover/copy/shape
             // toggles alter pixels without cell writes. Any change forces
@@ -4980,6 +4983,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (self.sbNeedsFrames(context_mod.nowMs())) {
                     poll_timeout = if (poll_timeout < 0) 33 else @min(poll_timeout, 33);
                 }
+                // Selection edge autoscroll: wake at 60Hz while a
+                // drag is parked in an edge zone, or the scroll
+                // stalls once the glide settles between rows. The
+                // fine cadence keeps the accelerated rate streaming
+                // instead of stepping in bursts.
+                if (cfg.selection and self.selEdgeActive()) {
+                    poll_timeout = if (poll_timeout < 0) 16 else @min(poll_timeout, 16);
+                }
                 const prc = linux.poll(fds.items.ptr, fds.items.len, poll_timeout);
                 if (linux.errno(prc) == .SUCCESS and (fds.items[0].revents & linux.POLL.IN) != 0) {
                     if (c.wl_display_read_events(self.display) < 0) {
@@ -5136,6 +5147,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 // latches and opacity lands (present() does both; the
                 // zero landing takes one last full clean).
                 if (self.sbNeedsFrames(context_mod.nowMs())) {
+                    self.needs_render = true;
+                }
+                // Edge autoscroll tick: scroll the viewport while a
+                // selection drag is parked in the top/bottom edge
+                // cell. Runs every iteration (not only mid-drag) so
+                // stale timing resets when the drag ends.
+                if (cfg.selection and self.selEdgeTick(context_mod.nowMs())) {
                     self.needs_render = true;
                 }
                 if (self.needs_render and self.configured and !self.frame_pending and !self.delayed_render.delayed) {
@@ -5346,6 +5364,130 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const want = self.scrollbarVisible(now_ms);
             const tgt: u8 = if (want) scrollbar_mod.MAX_ALPHA else 0;
             return want != self.sb_show or self.sb_alpha != tgt;
+        }
+
+        // -- selection edge autoscroll ---------------------------------------
+        // Holding a selection drag in the top/bottom edge zone (the
+        // outer three rows) scrolls the viewport through history
+        // (up) or back toward live (down) while the drag continues,
+        // so a selection can span more than one screenful. Speed
+        // grows with depth into the zone and with hold time. The
+        // focus rides the painted viewport via takeExtendRows in
+        // present(), which keeps the highlight glued to the
+        // smooth-scroll glide.
+
+        /// Fractional pointer row relative to the grid top (cell 0
+        /// spans [0, 1); negative is above the grid). Raw pixels, not
+        /// the clamped ptrCell row, so pushing past the grid into
+        /// the padding speeds the scroll up.
+        fn ptrRowF(self: *Self) f32 {
+            const offs = self.cellOffsets();
+            const py: i32 = self.ptrPxY(self.ptr_sy);
+            const ch: f32 = @floatFromInt(@max(self.cell_h, 1));
+            return @as(f32, @floatFromInt(py - offs.y)) / ch;
+        }
+
+        /// Edge zone under the pointer for the live selection drag,
+        /// or null when no drag is parked in a zone the viewport can
+        /// serve. The top chrome (header/tab strip) never counts:
+        /// motion there belongs to the chrome, not the grid.
+        fn selEdgeAt(self: *Self) ?selection_mod.EdgeScroll {
+            if (!self.sel_drag or !self.sel.active or !self.sel.drag_moved) return null;
+            if (self.ctx.alt_active or self.ctx.mouse_mode != .off or self.copy_active or self.find_active) return null;
+            if (cfg.indium and self.menu.open) return null;
+            const rows = self.ctx.grid.rows;
+            if (rows == 0 or self.cell_h <= 0) return null;
+            const py: i32 = self.ptrPxY(self.ptr_sy);
+            if (py < @as(i32, @intCast(self.chromeHeight()))) return null;
+            return selection_mod.edgeScrollAt(self.ptrRowF(), rows);
+        }
+
+        /// True while a selection drag is parked in an edge zone with
+        /// scrollable history in that direction: the run loop then
+        /// wakes on a short timer and ticks the autoscroll.
+        fn selEdgeActive(self: *Self) bool {
+            const edge = self.selEdgeAt() orelse return false;
+            return if (edge.dir > 0)
+                self.ctx.grid.view_offset < self.ctx.grid.sb_len
+            else
+                self.ctx.grid.view_offset > 0;
+        }
+
+        /// Advance edge autoscroll by the elapsed time since the last
+        /// tick and scroll the viewport. Returns true when the
+        /// viewport moved.
+        fn selEdgeTick(self: *Self, now_ms: i64) bool {
+            if (!self.sel_drag or !self.sel.active) {
+                self.sel.resetEdge();
+                return false;
+            }
+            const edge = self.selEdgeAt() orelse {
+                self.sel.resetEdge();
+                return false;
+            };
+            const delta = self.sel.edgeTick(now_ms, edge, self.ctx.grid.view_offset < self.ctx.grid.sb_len, self.ctx.grid.view_offset > 0);
+            if (delta == 0) return false;
+            self.ctx.grid.scrollView(delta);
+            // Head-start the glide by half the stepped rows so the
+            // painted viewport starts moving in the next frame
+            // instead of waiting out the exponential chase from a
+            // standstill. The bound is the settled target, so this
+            // can never paint past the live view offset.
+            // takeExtendRows in present() consumes the advance.
+            const target: f32 = @floatFromInt(self.ctx.grid.view_offset);
+            const half: f32 = @as(f32, @floatFromInt(delta)) * 0.5;
+            if (delta > 0) {
+                self.flow.shown_off = @min(target, self.flow.shown_off + half);
+            } else {
+                self.flow.shown_off = @max(target, self.flow.shown_off + half);
+            }
+            self.clearHover(); // content moved under the cursor
+            if (cfg.scrollbar) self.sbBump();
+            self.needs_render = true;
+            return true;
+        }
+
+        /// Re-derive a word/line drag from the painted cell under the
+        /// pointer after a scroll extension: takeExtendRows shifts
+        /// only the focus row, so the span columns (and wrapped-line
+        /// boundaries) must come from the new edge row. Cell and
+        /// column modes keep their shifted focus, since the pointer
+        /// column already is the focus column there.
+        fn refreshWordLineDrag(self: *Self) void {
+            if (self.sel.mode != .word and self.sel.mode != .line) return;
+            const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+            const sb = self.ctx.grid.sb_len;
+            const erow = selection_mod.dragRowAt(cc.row, @min(self.ctx.grid.view_offset, sb), self.flow.viewEff(sb), self.ctx.grid.rows);
+            switch (self.sel.mode) {
+                .word => self.sel.updateWordDrag(&self.ctx.grid, cc.col, erow),
+                .line => self.sel.updateLineDrag(&self.ctx.grid, erow),
+                else => {},
+            }
+        }
+
+        /// Snap the drag focus to the live edge cell on release when
+        /// the pointer is still in the edge cell itself: the
+        /// smooth-scroll glide may still be travelling toward the
+        /// autoscrolled offset, and the released selection must
+        /// reach the row under the pointer in the settled view, not
+        /// stop at the last painted row. No-op anywhere else in the
+        /// wider zone, where the painted focus is already correct.
+        fn finishEdgeDrag(self: *Self) void {
+            if (self.sel.edge_dir == 0 or self.cell_h <= 0 or self.ctx.grid.rows == 0) return;
+            const py: i32 = self.ptrPxY(self.ptr_sy);
+            if (py < @as(i32, @intCast(self.chromeHeight()))) return;
+            const row_f = self.ptrRowF();
+            const edge = selection_mod.edgeScrollAt(row_f, self.ctx.grid.rows) orelse return;
+            if (edge.dir != self.sel.edge_dir) return;
+            const rows_f: f32 = @floatFromInt(self.ctx.grid.rows);
+            if (edge.dir > 0 and row_f >= 1.0) return;
+            if (edge.dir < 0 and row_f < rows_f - 1.0) return;
+            const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+            switch (self.sel.mode) {
+                .cell, .column => self.sel.update(cc.col, @intCast(selection_mod.Selection.toAbs(&self.ctx.grid, cc.row))),
+                .word => self.sel.updateWordDrag(&self.ctx.grid, cc.col, cc.row),
+                .line => self.sel.updateLineDrag(&self.ctx.grid, cc.row),
+            }
         }
 
         // -- find (Ctrl+Shift+F bottom bar) -----------------------------------
@@ -7647,6 +7789,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         self.needs_render = true;
                     } else {
                         self.sel_drag = false;
+                        self.finishEdgeDrag();
+                        self.sel.resetEdge();
                         if ((self.sel.mode == .cell or self.sel.mode == .column) and self.sel.anchor_col == self.sel.focus_col and self.sel.anchor_row == self.sel.focus_row) {
                             self.sel.clear();
                         } else if (self.sel.active) {
