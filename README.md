@@ -14,7 +14,7 @@ Keep in mind this is still experimental and you will surely find issues. If you 
 - **Kitty graphics**: inline image previews for `yazi`, `chafa`, etc.
 - **Adaptive TUI padding**: pads your shell, but drops to 0px edge-to-edge in full-screen apps (`nvim`, `btop`, `yazi`).
 - **Smart click**: `Ctrl+click` files to open in your editor, `Ctrl+click` folders to `cd`.
-- **Smart selection**: double-click words/URLs, triple-click lines, and `Alt+drag` for a rectangular column of text.
+- **Smart selection**: double-click words/URLs, triple-click lines, `Alt+drag` for a rectangular column of text, and drag near the top or bottom edge to auto-scroll through history with hold-to-accelerate speed.
 - **Follows your cwd**: optionally start new windows in the last active zinc window's directory with `session-inherit-cwd = true`; `zinc --cwd /path` overrides it.
 - **Terminal tabs**: `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close, `Ctrl+Tab` cycle, `Alt+1..9` jump. New tabs inherit the active tab's cwd; the tab bar auto-hides with a single tab.
 - **Settings GUI**: press `Esc` on an empty prompt (or `Ctrl+,` anywhere) to change settings live.
