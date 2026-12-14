@@ -4,13 +4,14 @@
 //! clear old preedit -> delete surrounding -> insert commit -> install
 //! new preedit. (Foot skips surrounding entirely; we implement it.)
 //!
-//! Byte budgets: preedit/commit/surrounding buffers are fixed 4KB.
-//! Real IMEs send tens of bytes; truncation is silent and safe.
+//! Byte budgets: preedit/commit/surrounding buffers are capped at
+//! MAX_TEXT (4000, the text-input-v3 per-message limit). Real IMEs send
+//! tens of bytes; truncation is silent and safe.
 
 const std = @import("std");
 const utf8_mod = @import("../util/utf8.zig");
 
-pub const MAX_TEXT: usize = 4096;
+pub const MAX_TEXT: usize = 4000;
 
 /// What done() resolved: the backend forwards the commit bytes to the
 /// PTY, emits deletes as keys, and repaints when preedit changed.
@@ -47,12 +48,16 @@ pub const Ime = struct {
     pend_del_before: u32 = 0,
     pend_del_after: u32 = 0,
     /// Bytes of surrounding text before/after the cursor from the last
-    /// batch we sent (used to size delete requests). The backend keeps
-    /// these in sync via setSent().
+    /// batch we sent (used to size delete requests and to dedup the
+    /// post-done resync). The backend keeps these in sync via setSent().
     sent_before: [MAX_TEXT]u8 = undefined,
     sent_before_len: usize = 0,
     sent_after: [MAX_TEXT]u8 = undefined,
     sent_after_len: usize = 0,
+    /// False until setSent() ran, and after forgetSent(): the protocol
+    /// invalidates all client state on enter/disable, so the next batch
+    /// must be sent even when the text is unchanged.
+    sent_valid: bool = false,
 
     pub fn resetPending(self: *Ime) void {
         self.has_pend_preedit = false;
@@ -71,6 +76,13 @@ pub const Ime = struct {
     pub fn resetAll(self: *Ime) void {
         self.resetPending();
         self.clearPreedit();
+        self.forgetSent();
+    }
+
+    /// Mark the last sent surrounding batch invalid: the next sync must
+    /// resend even if the text compares equal (enter/disable semantics).
+    pub fn forgetSent(self: *Ime) void {
+        self.sent_valid = false;
     }
 
     pub fn preeditSlice(self: *const Ime) []const u8 {
@@ -133,7 +145,16 @@ pub const Ime = struct {
         if (serial != self.serial) return .{};
         var act = DoneAction{};
         // 1. Old preedit goes away (repaint if anything was showing).
-        if (self.preedit_len > 0) act.preedit_changed = true;
+        //    Reinstalling byte-identical preedit (fcitx5 force-updates it on
+        //    every done ack) is not a change and must not flag a repaint.
+        const pend_hidden = self.pend_begin < 0 or self.pend_end < 0;
+        const same_preedit = self.has_pend_preedit and
+            self.pend_preedit_len == self.preedit_len and
+            std.mem.eql(u8, self.pend_preedit[0..self.pend_preedit_len], self.preeditSlice()) and
+            self.pend_begin == self.cursor_begin and
+            self.pend_end == self.cursor_end and
+            self.hidden == pend_hidden;
+        if (self.preedit_len > 0 and !same_preedit) act.preedit_changed = true;
         self.clearPreedit();
         // 2. Requested surrounding deletes become char counts for the
         // backend to emit as keys (terminals can't edit shell state).
@@ -153,8 +174,8 @@ pub const Ime = struct {
             const e = resolveCursor(t, self.pend_end) orelse t.len;
             self.cursor_begin = @intCast(@min(b, t.len));
             self.cursor_end = @intCast(@min(e, t.len));
-            self.hidden = self.pend_begin < 0 or self.pend_end < 0;
-            act.preedit_changed = true;
+            self.hidden = pend_hidden;
+            if (!same_preedit) act.preedit_changed = true;
         }
         self.resetPending();
         return act;
@@ -167,6 +188,17 @@ pub const Ime = struct {
         const na = @min(after.len, MAX_TEXT);
         @memcpy(self.sent_after[0..na], after[0..na]);
         self.sent_after_len = na;
+        self.sent_valid = true;
+    }
+
+    /// True when (before, after) is byte-identical to the last batch sent.
+    /// The split encodes the cursor, so a pure cursor move changes the
+    /// split and counts as a change. False when nothing valid was sent
+    /// yet (initial state, or after forgetSent/resetAll).
+    pub fn sentMatches(self: *const Ime, before: []const u8, after: []const u8) bool {
+        if (!self.sent_valid) return false;
+        return std.mem.eql(u8, self.lastSentBefore(), before) and
+            std.mem.eql(u8, self.lastSentAfter(), after);
     }
 
     fn lastSentBefore(self: *const Ime) []const u8 {
@@ -204,9 +236,9 @@ pub fn cellWidth(cp: u21) usize {
 
 /// Extract the cursor's logical line as surrounding text: walk up over
 /// wrapped rows to the line start, forward to the line end, UTF-8 encode
-/// runes into out (4KB cap). Returns bytes used and the cursor's byte
-/// index. Logical (not viewport) rows: IME context must not shift with
-/// scroll position.
+/// runes into out (callers pass a MAX_TEXT buffer). Returns bytes used
+/// and the cursor's byte index. Logical (not viewport) rows: IME
+/// context must not shift with scroll position.
 pub const Surrounding = struct {
     len: usize = 0,
     cursor: usize = 0,
@@ -336,6 +368,110 @@ test "resetAll clears focus state for disable/leave" {
     ime.resetAll();
     try std.testing.expectEqual(@as(usize, 0), ime.preedit_len);
     try std.testing.expect(ime.hidden);
+}
+
+test "identical preedit reinstall does not flag a repaint" {
+    var ime = Ime{};
+    ime.serial = 3;
+    ime.stagePreedit("あい", 0, 6);
+    _ = ime.finish(3);
+    // fcitx5 force-updates the same preedit on every done ack: no repaint.
+    ime.stagePreedit("あい", 0, 6);
+    const act = ime.finish(3);
+    try std.testing.expect(!act.preedit_changed);
+    try std.testing.expectEqualStrings("あい", ime.preeditSlice());
+    // A real change still flags.
+    ime.stagePreedit("あいう", 0, 9);
+    const act2 = ime.finish(3);
+    try std.testing.expect(act2.preedit_changed);
+}
+
+test "sentMatches dedups identical batches, cursor move counts" {
+    var ime = Ime{};
+    // Nothing sent yet: never matches, even for empty text.
+    try std.testing.expect(!ime.sentMatches("", ""));
+    ime.setSent("ab", "cd");
+    try std.testing.expect(ime.sentMatches("ab", "cd"));
+    try std.testing.expect(!ime.sentMatches("ab", "ce"));
+    // Same total text, cursor moved: the before/after split differs.
+    try std.testing.expect(!ime.sentMatches("a", "bcd"));
+    try std.testing.expect(!ime.sentMatches("abc", "d"));
+    // Invalidated state never matches.
+    ime.forgetSent();
+    try std.testing.expect(!ime.sentMatches("ab", "cd"));
+}
+
+test "resetAll invalidates sent state (enable must resend)" {
+    var ime = Ime{};
+    ime.setSent("prompt ", "");
+    try std.testing.expect(ime.sentMatches("prompt ", ""));
+    ime.resetAll();
+    try std.testing.expect(!ime.sentMatches("prompt ", ""));
+}
+
+test "done resync stays silent while surrounding is unchanged (#44)" {
+    // Backend wiring replica: after done(), resend only when
+    // sentMatches() is false. Fcitx5 acks every commit with a done, so
+    // an unconditional resend loops forever; the gate must terminate.
+    var ime = Ime{};
+    ime.serial = 1;
+    ime.setSent("~/GitHub/zinc main ", "0.17.1");
+    var sends: usize = 0;
+    var i: usize = 0;
+    while (i < 10_000) : (i += 1) {
+        if (!ime.sentMatches("~/GitHub/zinc main ", "0.17.1")) {
+            sends += 1;
+            ime.setSent("~/GitHub/zinc main ", "0.17.1");
+            ime.serial += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), sends);
+    // A real surrounding change still goes out exactly once.
+    try std.testing.expect(!ime.sentMatches("~/GitHub/zinc main x", "0.17.1"));
+}
+
+test "MAX_TEXT stays within the protocol 4000-byte message limit" {
+    try std.testing.expect(MAX_TEXT <= 4000);
+}
+
+const StubCell44 = struct { rune: u32 = 0, wrapped: bool = false };
+const StubGrid44 = struct {
+    cols: usize = 24,
+    rows: usize = 1,
+    cells: []const StubCell44 = &.{},
+    pub fn rowSliceConst(self: *const StubGrid44, row: u16) []const StubCell44 {
+        _ = row;
+        return self.cells;
+    }
+};
+
+test "surroundingText cursor is a byte offset, not a char index" {
+    // "~/GitHub/zinc main ❯ " — 21 chars, 23 bytes (❯ is 3 bytes).
+    const s = "~/GitHub/zinc main \xe2\x9d\xaf ";
+    var cells: [24]StubCell44 = @splat(.{});
+    var idx: usize = 0;
+    var b: usize = 0;
+    while (b < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[b]) catch unreachable;
+        const cp = std.unicode.utf8Decode(s[b..][0..len]) catch unreachable;
+        cells[idx] = .{ .rune = cp };
+        idx += 1;
+        b += len;
+    }
+    try std.testing.expectEqual(@as(usize, 21), idx);
+    var grid = StubGrid44{ .cells = cells[0..21] };
+    var out: [MAX_TEXT]u8 = undefined;
+    // Cursor after "❯ ": byte 23, not char 21.
+    const end = surroundingText(&grid, 21, 0, &out);
+    try std.testing.expectEqual(@as(usize, 23), end.len);
+    try std.testing.expectEqual(@as(usize, 23), end.cursor);
+    // Cursor just after ❯ (col 20): 19 ASCII bytes + 3 = byte 22.
+    const mid = surroundingText(&grid, 20, 0, &out);
+    try std.testing.expectEqual(@as(usize, 22), mid.cursor);
+    // Cursor at ❯ itself (col 19): byte 19.
+    const at = surroundingText(&grid, 19, 0, &out);
+    try std.testing.expectEqual(@as(usize, 19), at.cursor);
+    _ = &grid;
 }
 
 fn act_preedit(ime: *const Ime) bool {
