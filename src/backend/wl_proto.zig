@@ -227,6 +227,8 @@ pub const xdg_toplevel = struct {
     pub const SET_MIN_SIZE: u32 = 8;
     pub const SET_MAXIMIZED: u32 = 9;
     pub const UNSET_MAXIMIZED: u32 = 10;
+    pub const SET_FULLSCREEN: u32 = 11;
+    pub const UNSET_FULLSCREEN: u32 = 12;
     pub const SET_MINIMIZED: u32 = 13;
 
     var methods = [_]c.wl_message{
