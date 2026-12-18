@@ -390,12 +390,26 @@ pub fn transformDir(m: Mat4, v: Vec3) Vec3 {
     };
 }
 
-fn orthoProj(half_w: f32, half_h: f32) Mat4 {
+fn orthoProj(half_w: f32, half_h: f32, half_d: f32) Mat4 {
     var m = matIdentity();
     m[0] = 1.0 / half_w;
     m[5] = 1.0 / half_h;
-    m[10] = -1.0 / 20.0; // view +Z (toward camera) -> smaller NDC z (nearer)
+    // View +Z (toward camera) -> smaller NDC z (nearer). Depth range
+    // follows the projected bounds (see frameWithBounds), never zoom:
+    // zooming must not clip geometry in Z.
+    m[10] = -1.0 / @max(half_d, 0.001);
     return m;
+}
+
+/// Projected half-extents of an axis-aligned box under rotation `rot`:
+/// `|R| * half` (componentwise abs). Single source of truth for XY
+/// fit and Z depth — follows whatever rotation eulerZYXdeg builds.
+fn projectedHalfExtents(rot: Mat4, half: Vec3) Vec3 {
+    return .{
+        @abs(rot[0]) * half[0] + @abs(rot[4]) * half[1] + @abs(rot[8]) * half[2],
+        @abs(rot[1]) * half[0] + @abs(rot[5]) * half[1] + @abs(rot[9]) * half[2],
+        @abs(rot[2]) * half[0] + @abs(rot[6]) * half[1] + @abs(rot[10]) * half[2],
+    };
 }
 
 // ------------------------------------------------------------ anim sampling
@@ -717,22 +731,24 @@ fn frameWithBounds(
     const half_y = (bmax[1] - bmin[1]) * 0.5 * s;
     const half_z = (bmax[2] - bmin[2]) * 0.5 * s;
     const cy = half_y;
-    const yaw = yaw_deg * std.math.pi / 180.0;
-    const pitch = pitch_deg * std.math.pi / 180.0;
-    // Exact projection of the rotated envelope box. `eulerZYXdeg` with
-    // rz=0 is Ry(yaw) * Rx(pitch): pitch acts on Y/Z first, then yaw
-    // mixes the pitched Z extent into view X.
-    const h_view = half_y * @abs(@cos(pitch)) + half_z * @abs(@sin(pitch));
-    const z_pitched = half_y * @abs(@sin(pitch)) + half_z * @abs(@cos(pitch));
-    const w_view = half_x * @abs(@cos(yaw)) + z_pitched * @abs(@sin(yaw));
+    // Projected extents come from the actual rotation matrix. The
+    // envelope is centered at the view origin on every axis (X/Z by
+    // `pre`, Y by the -cy offset in rot_about), so the projected
+    // depth extent directly gives the orthographic half-depth.
+    const rot = eulerZYXdeg(pitch_deg, yaw_deg, 0);
+    const projected = projectedHalfExtents(rot, .{ half_x, half_y, half_z });
+    const w_view = projected[0];
+    const h_view = projected[1];
     // 8% slack for between-sample animation excursions and keyframe
     // overshoot; the envelope already covers the sampled extremes.
+    // Padding reduces framing changes but does not guarantee
+    // containment between samples.
     const fit_h = @max(h_view, w_view / @max(aspect, 0.05)) * 1.08;
     const hh: f32 = fit_h / @max(zoom, 0.05);
     const hw: f32 = hh * @max(aspect, 0.05);
-    const rot = eulerZYXdeg(pitch_deg, yaw_deg, 0);
+    const half_d = @max(@as(f32, 0.01), projected[2] * 1.08 + 0.01);
     const rot_about = matMul(rot, matTranslation(0, -cy, 0));
-    const vp = matMul(orthoProj(hw, hh), matMul(rot_about, pre));
+    const vp = matMul(orthoProj(hw, hh, half_d), matMul(rot_about, pre));
 
     const n = @min(model.bones.len, @min(world.len, @min(mvp_out.len, nrm_out.len)));
     for (0..n) |i| {
@@ -2106,4 +2122,88 @@ test "player initial selection does not crossfade" {
     try std.testing.expectEqual(@as(u32, 2), p.anim);
     p.selectInitialAnim(&model, 99);
     try std.testing.expectEqual(@as(u32, 2), p.anim);
+}
+
+test "projectedHalfExtents matches brute-force corner rotation" {
+    const half: Vec3 = .{ 3, 7, 5 };
+    const rots = [_]Mat4{
+        eulerZYXdeg(0, 0, 0),
+        eulerZYXdeg(23, 37, 0),
+        eulerZYXdeg(-30, 90, 0),
+        eulerZYXdeg(10, -135, 0),
+    };
+    for (rots) |rot| {
+        const projected = projectedHalfExtents(rot, half);
+        var brute: Vec3 = .{ 0, 0, 0 };
+        for ([_]f32{ -1, 1 }) |sx| {
+            for ([_]f32{ -1, 1 }) |sy| {
+                for ([_]f32{ -1, 1 }) |sz| {
+                    const p = transformPoint(rot, .{ sx * half[0], sy * half[1], sz * half[2] });
+                    for (0..3) |ax| brute[ax] = @max(brute[ax], @abs(p[ax]));
+                }
+            }
+        }
+        for (0..3) |ax| {
+            try std.testing.expect(approx(projected[ax], brute[ax]));
+        }
+    }
+}
+
+test "frameMatrices contains envelope corners in NDC at arbitrary angles" {
+    const Case = struct {
+        min: Vec3,
+        max: Vec3,
+        yaw: f32,
+        pitch: f32,
+        aspect: f32,
+        zoom: f32,
+        check_xy: bool = true,
+    };
+    const cases = [_]Case{
+        // Non-cubic boxes at cardinal and non-cardinal angles.
+        .{ .min = .{ -10, 0, -3 }, .max = .{ 10, 24, 3 }, .yaw = 0, .pitch = 0, .aspect = 1.0, .zoom = 1.0 },
+        .{ .min = .{ -10, 0, -3 }, .max = .{ 10, 24, 3 }, .yaw = 90, .pitch = 0, .aspect = 1.0, .zoom = 1.0 },
+        .{ .min = .{ -10, 0, -3 }, .max = .{ 10, 24, 3 }, .yaw = 37, .pitch = 23, .aspect = 0.8, .zoom = 1.0 },
+        .{ .min = .{ -10, 0, -3 }, .max = .{ 10, 24, 3 }, .yaw = -135, .pitch = -30, .aspect = 1.4, .zoom = 1.0 },
+        // Tall narrow and wide shallow extremes.
+        .{ .min = .{ -2, 0, -2 }, .max = .{ 2, 48, 2 }, .yaw = 45, .pitch = 10, .aspect = 0.6, .zoom = 1.0 },
+        .{ .min = .{ -30, 0, -2 }, .max = .{ 30, 6, 2 }, .yaw = 200, .pitch = -15, .aspect = 1.8, .zoom = 1.0 },
+        // Deeper than the old fixed +-20 depth range: Z must fit at
+        // every yaw, including when depth becomes screen width.
+        .{ .min = .{ -4, 0, -40 }, .max = .{ 4, 16, 40 }, .yaw = 45, .pitch = 0, .aspect = 1.0, .zoom = 1.0 },
+        .{ .min = .{ -4, 0, -40 }, .max = .{ 4, 16, 40 }, .yaw = 90, .pitch = 20, .aspect = 1.2, .zoom = 1.0 },
+        // Degenerate flat box: zero depth extent.
+        .{ .min = .{ -5, 0, 0 }, .max = .{ 5, 10, 0 }, .yaw = 30, .pitch = 15, .aspect = 1.0, .zoom = 1.0 },
+        // Extreme zooms: Z containment must hold regardless of zoom.
+        // Zoom > 1 magnifies (XY intentionally crops); zoom < 1 shrinks. 
+        .{ .min = .{ -6, 0, -20 }, .max = .{ 6, 20, 20 }, .yaw = 60, .pitch = -20, .aspect = 1.0, .zoom = 8.0, .check_xy = false },
+        .{ .min = .{ -6, 0, -20 }, .max = .{ 6, 20, 20 }, .yaw = 60, .pitch = -20, .aspect = 1.0, .zoom = 0.1 },
+    };
+
+    var bones = [_]Bone{.{ .name = "root" }};
+    const world = [_]Mat4{matIdentity()};
+    var mvp: [1]Mat4 = undefined;
+    var nrm: [1]Mat4 = undefined;
+
+    for (cases) |c| {
+        const model = Model{
+            .bones = bones[0..],
+            .bounds_min = c.min,
+            .bounds_max = c.max,
+            .height = 24,
+        };
+        frameMatrices(&model, &world, null, c.yaw, c.pitch, c.aspect, c.zoom, &mvp, &nrm);
+        for ([_]f32{ c.min[0], c.max[0] }) |x| {
+            for ([_]f32{ c.min[1], c.max[1] }) |y| {
+                for ([_]f32{ c.min[2], c.max[2] }) |z| {
+                    const p = transformPoint(mvp[0], .{ x, y, z });
+                    if (c.check_xy) {
+                        try std.testing.expect(p[0] >= -1.001 and p[0] <= 1.001);
+                        try std.testing.expect(p[1] >= -1.001 and p[1] <= 1.001);
+                    }
+                    try std.testing.expect(p[2] >= -1.001 and p[2] <= 1.001);
+                }
+            }
+        }
+    }
 }
