@@ -8,6 +8,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const gl_mod = @import("render/gl.zig");
 const ipc = @import("render/gpu_ipc.zig");
+const pet_mod = @import("gfx/pet.zig");
 
 const WORKER_SOCK_FD: linux.fd_t = 3;
 
@@ -49,6 +50,9 @@ const PLANE_MOD_HI_ATTRS = [ipc.MAX_PLANES]c_int{ 0x3444, 0x3446, 0x3448, 0x344A
 const GL_FRAMEBUFFER: gl_mod.GLenum = 0x8D40;
 const GL_COLOR_ATTACHMENT0: gl_mod.GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: gl_mod.GLenum = 0x8CD5;
+const GL_RENDERBUFFER: gl_mod.GLenum = 0x8D41;
+const GL_DEPTH_ATTACHMENT: gl_mod.GLenum = 0x8D20;
+const GL_DEPTH_COMPONENT24: gl_mod.GLenum = 0x81A5;
 
 fn lookupOpt(lib: *std.DynLib, comptime OptFn: type, name: [:0]const u8) OptFn {
     return lib.lookup(@typeInfo(OptFn).optional.child, name);
@@ -139,6 +143,11 @@ const EglGlesFns = struct {
     glFramebufferTexture2D: *const fn (gl_mod.GLenum, gl_mod.GLenum, gl_mod.GLenum, gl_mod.GLuint, gl_mod.GLint) callconv(.c) void,
     glCheckFramebufferStatus: *const fn (gl_mod.GLenum) callconv(.c) gl_mod.GLenum,
     glFinish: *const fn () callconv(.c) void,
+    glGenRenderbuffers: *const fn (gl_mod.GLsizei, [*]gl_mod.GLuint) callconv(.c) void,
+    glDeleteRenderbuffers: *const fn (gl_mod.GLsizei, [*]const gl_mod.GLuint) callconv(.c) void,
+    glBindRenderbuffer: *const fn (gl_mod.GLenum, gl_mod.GLuint) callconv(.c) void,
+    glRenderbufferStorage: *const fn (gl_mod.GLenum, gl_mod.GLenum, gl_mod.GLsizei, gl_mod.GLsizei) callconv(.c) void,
+    glFramebufferRenderbuffer: *const fn (gl_mod.GLenum, gl_mod.GLenum, gl_mod.GLenum, gl_mod.GLuint) callconv(.c) void,
 
     fn open() !EglGlesFns {
         var egl = std.DynLib.open("libEGL.so.1") catch return error.NoEgl;
@@ -186,6 +195,11 @@ const EglGlesFns = struct {
             .glFramebufferTexture2D = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glFramebufferTexture2D), "glFramebufferTexture2D"),
             .glCheckFramebufferStatus = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glCheckFramebufferStatus), "glCheckFramebufferStatus"),
             .glFinish = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glFinish), "glFinish"),
+            .glGenRenderbuffers = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glGenRenderbuffers), "glGenRenderbuffers"),
+            .glDeleteRenderbuffers = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glDeleteRenderbuffers), "glDeleteRenderbuffers"),
+            .glBindRenderbuffer = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glBindRenderbuffer), "glBindRenderbuffer"),
+            .glRenderbufferStorage = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glRenderbufferStorage), "glRenderbufferStorage"),
+            .glFramebufferRenderbuffer = try lookupGl.get(&gles, gpa_fn, @TypeOf(@as(EglGlesFns, undefined).glFramebufferRenderbuffer), "glFramebufferRenderbuffer"),
         };
     }
 
@@ -239,6 +253,11 @@ const EglGlesFns = struct {
             .texParameteri = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).texParameteri), "glTexParameteri"),
             .texImage2D = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).texImage2D), "glTexImage2D"),
             .texSubImage2D = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).texSubImage2D), "glTexSubImage2D"),
+            .uniform3f = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).uniform3f), "glUniform3f"),
+            .uniformMatrix4fv = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).uniformMatrix4fv), "glUniformMatrix4fv"),
+            .drawElements = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).drawElements), "glDrawElements"),
+            .depthFunc = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthFunc), "glDepthFunc"),
+            .depthMask = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthMask), "glDepthMask"),
         };
     }
 
@@ -253,6 +272,7 @@ const Slot = struct {
     egl_img: ?*anyopaque = null,
     tex: gl_mod.GLuint = 0,
     fbo: gl_mod.GLuint = 0,
+    rbo: gl_mod.GLuint = 0, // depth24 for the 3D pet pass
 };
 
 const Worker = struct {
@@ -272,10 +292,77 @@ const Worker = struct {
     slot_gen: u32 = 0,
     win_w: i32 = 0,
     win_h: i32 = 0,
+    pet_synced_version: u32 = 0,
+    pet_synced: bool = false,
+    pet_mvp: std.ArrayList(pet_mod.Mat4) = .empty,
+    pet_nrm: std.ArrayList(pet_mod.Mat4) = .empty,
+
+    /// Copy bone matrices from SHM every frame; re-upload geometry +
+    /// textures only when the sender's pet_version changes.
+    fn syncPet(self: *Worker, msg: *const ipc.ParentMsg, shm: []const u8) !void {
+        const gpa = self.renderer.gpa;
+        const bone_n: usize = @min(@as(usize, msg.pet_bone_count), ipc.PET_MAX_BONES);
+        if (bone_n == 0) return;
+        if (bone_n * 32 * 4 > ipc.PET_MATS_BYTES) return error.InvalidData;
+        const mats: [*]const f32 = @ptrCast(@alignCast(shm.ptr + ipc.PET_MATS_OFFSET));
+        self.pet_mvp.clearRetainingCapacity();
+        self.pet_nrm.clearRetainingCapacity();
+        for (0..bone_n) |i| {
+            try self.pet_mvp.append(gpa, mats[i * 16 ..][0..16].*);
+            try self.pet_nrm.append(gpa, mats[(bone_n + i) * 16 ..][0..16].*);
+        }
+        if (self.pet_synced and msg.pet_version == self.pet_synced_version) return;
+
+        const vert_count: usize = msg.pet_vert_count;
+        const idx_count: usize = msg.pet_idx_count;
+        const part_count: usize = msg.pet_part_count;
+        const geom = shm[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
+        const idx_off = ipc.petGeomIndicesOffset(vert_count);
+        const parts_off = ipc.petGeomPartsOffset(vert_count, idx_count);
+        if (parts_off + part_count * @sizeOf(pet_mod.Part) > geom.len) return error.InvalidData;
+        const verts_ptr: [*]const pet_mod.Vert = @ptrCast(@alignCast(geom.ptr));
+        const idx_ptr: [*]const u32 = @ptrCast(@alignCast(geom.ptr + idx_off));
+        const parts_ptr: [*]const pet_mod.Part = @ptrCast(@alignCast(geom.ptr + parts_off));
+
+        var texes: [ipc.PET_MAX_MATS]gl_mod.PetTexUpload = undefined;
+        var unlit: [ipc.PET_MAX_MATS]bool = @splat(false);
+        const ntex: usize = @min(@as(usize, msg.pet_tex_count), ipc.PET_MAX_MATS);
+        for (0..ntex) |ti| {
+            const tw = msg.pet_tex_w[ti];
+            const th = msg.pet_tex_h[ti];
+            const off: usize = msg.pet_tex_off[ti];
+            const bytes = @as(usize, tw) * th * 4;
+            if (tw == 0 or th == 0 or off + bytes > ipc.PET_TEX_BYTES) {
+                texes[ti] = .{ .w = 0, .h = 0, .rgba = &.{} };
+                continue;
+            }
+            texes[ti] = .{
+                .w = tw,
+                .h = th,
+                .rgba = shm[ipc.PET_TEX_OFFSET + off .. ipc.PET_TEX_OFFSET + off + bytes],
+            };
+            unlit[ti] = msg.pet_unlit[ti] != 0;
+        }
+        try self.renderer.petUpload(
+            gpa,
+            verts_ptr[0..vert_count],
+            idx_ptr[0..idx_count],
+            parts_ptr[0..part_count],
+            texes[0..ntex],
+            unlit[0..ntex],
+            msg.pet_version,
+        );
+        self.pet_synced_version = msg.pet_version;
+        self.pet_synced = true;
+    }
 
     fn destroySlots(self: *Worker) void {
         self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
         for (&self.slots) |*s| {
+            if (s.rbo != 0) {
+                self.egl_fns.glDeleteRenderbuffers(1, @ptrCast(&s.rbo));
+                s.rbo = 0;
+            }
             if (s.fbo != 0) {
                 self.egl_fns.glDeleteFramebuffers(1, @ptrCast(&s.fbo));
                 s.fbo = 0;
@@ -297,6 +384,8 @@ const Worker = struct {
 
     fn deinit(self: *Worker) void {
         self.destroySlots();
+        self.pet_mvp.deinit(self.renderer.gpa);
+        self.pet_nrm.deinit(self.renderer.gpa);
         self.renderer.deinit();
         if (self.dpy) |dpy| {
             _ = self.egl_fns.eglMakeCurrent(dpy, null, null, null);
@@ -344,6 +433,7 @@ const Worker = struct {
             const bo = self.allocBo(w, h, fourcc, raw_mods) orelse return error.BoAllocFailed;
             var s = Slot{ .bo = bo };
             errdefer {
+                if (s.rbo != 0) self.egl_fns.glDeleteRenderbuffers(1, @ptrCast(&s.rbo));
                 if (s.fbo != 0) self.egl_fns.glDeleteFramebuffers(1, @ptrCast(&s.fbo));
                 if (s.tex != 0) self.gl_procs.deleteTextures(1, @ptrCast(&s.tex));
                 if (s.egl_img) |img| _ = self.egl_fns.eglDestroyImageKHR(dpy, img);
@@ -420,6 +510,10 @@ const Worker = struct {
             self.egl_fns.glGenFramebuffers(1, @ptrCast(&s.fbo));
             self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
             self.egl_fns.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl_mod.GL_TEXTURE_2D, s.tex, 0);
+            self.egl_fns.glGenRenderbuffers(1, @ptrCast(&s.rbo));
+            self.egl_fns.glBindRenderbuffer(GL_RENDERBUFFER, s.rbo);
+            self.egl_fns.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+            self.egl_fns.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s.rbo);
             if (self.egl_fns.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
                 self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 return error.FboIncomplete;
@@ -648,6 +742,10 @@ pub fn main(init: std.process.Init) !void {
 
                 w.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, w.slots[si].fbo);
                 w.renderer.submitInstances(inst_ptr[0..inst_n], w.win_w, w.win_h);
+                if (msg.pet_w > 0 and msg.pet_h > 0 and msg.pet_bone_count > 0) {
+                    w.syncPet(&msg, shm) catch {};
+                    w.renderer.drawPet(w.pet_mvp.items, w.pet_nrm.items, msg.pet_accent, msg.pet_x, msg.pet_y, msg.pet_w, msg.pet_h, w.win_w, w.win_h);
+                }
                 w.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 w.egl_fns.glFinish();
 

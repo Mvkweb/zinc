@@ -15,6 +15,7 @@ const P = @import("wl_proto.zig");
 const gl_mod = @import("../render/gl.zig");
 const ipc = @import("../render/gpu_ipc.zig");
 const indium_mod = @import("../gfx/indium.zig");
+const pet_mod = @import("../gfx/pet.zig");
 const atlas_mod = @import("../font/atlas.zig");
 
 extern fn execvpe(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
@@ -108,6 +109,8 @@ pub const SubsurfaceDmabuf = struct {
     atlas_synced_size: u16 = 0,
     color_synced_size: u16 = 0,
     frame_seq: u64 = 0,
+    pet_synced_version: u32 = 0,
+    pet_synced: bool = false,
 
     slots: [ipc.MAX_SLOTS]BufSlot = @splat(.{}),
     old_buffers: [ipc.MAX_SLOTS]?*P.Buffer = @splat(null),
@@ -755,6 +758,101 @@ pub const SubsurfaceDmabuf = struct {
             @memcpy(shm_slice[ipc.INSTANCES_OFFSET .. ipc.INSTANCES_OFFSET + inst_bytes.len], inst_bytes);
         }
 
+        // 3D pet: pack geometry/textures on version change, matrices every
+        // frame. Single-pet GPU transports use the topmost pet layer.
+        var pet_version: u32 = 0;
+        var pet_tex_count: u32 = 0;
+        var pet_vert_count: u32 = 0;
+        var pet_idx_count: u32 = 0;
+        var pet_part_count: u32 = 0;
+        var pet_bone_count: u32 = 0;
+        var pet_x: i32 = 0;
+        var pet_y: i32 = 0;
+        var pet_w: i32 = 0;
+        var pet_h: i32 = 0;
+        var pet_accent: u32 = 0;
+        var pet_tex_w: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        var pet_tex_h: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        var pet_tex_off: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        var pet_unlit: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        {
+            var best: ?*const indium_mod.Layer = null;
+            for (layers) |*l| {
+                if (l.pet_model == null or l.pet_view == null) continue;
+                if (best == null or l.z >= best.?.z) best = l;
+            }
+            if (best) |l| {
+                const model = &(l.pet_model.?);
+                const view = l.pet_view.?;
+                const bone_n = @min(model.bones.len, ipc.PET_MAX_BONES);
+                if (bone_n > 0 and view.w > 0 and view.h > 0 and l.pet_mvp.len >= bone_n and l.pet_nrm.len >= bone_n) {
+                    pet_version = l.pet_version ^ (l.id *% 7919);
+                    pet_vert_count = @intCast(model.verts.len);
+                    pet_idx_count = @intCast(model.indices.len);
+                    pet_part_count = @intCast(model.parts.len);
+                    pet_bone_count = @intCast(bone_n);
+                    pet_accent = l.pet_player.accent_rgb;
+
+                    const layer_x = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
+                    const layer_y = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
+                    const clip_w = @min(@as(i32, @intFromFloat(@round(l.motion.clip_w.value))), @as(i32, l.pw));
+                    const clip_h = @min(@as(i32, @intFromFloat(@round(l.motion.clip_h.value))), @as(i32, l.ph));
+                    var vx0 = @max(layer_x + view.x, layer_x);
+                    var vy0 = @max(layer_y + view.y, layer_y);
+                    var vx1 = @min(layer_x + view.x + view.w, @min(layer_x + clip_w, layer_x + @as(i32, l.pw)));
+                    var vy1 = @min(layer_y + view.y + view.h, @min(layer_y + clip_h, layer_y + @as(i32, l.ph)));
+                    vx0 = @max(vx0, 0);
+                    vy0 = @max(vy0, 0);
+                    vx1 = @min(vx1, w);
+                    vy1 = @min(vy1, h);
+                    if (vx1 > vx0 and vy1 > vy0) {
+                        pet_x = vx0;
+                        pet_y = vy0;
+                        pet_w = vx1 - vx0;
+                        pet_h = vy1 - vy0;
+
+                        if (!self.pet_synced or self.pet_synced_version != pet_version) {
+                            const geom = shm_slice[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
+                            const idx_off = ipc.petGeomIndicesOffset(model.verts.len);
+                            const parts_off = ipc.petGeomPartsOffset(model.verts.len, model.indices.len);
+                            const mats_ok = parts_off + model.parts.len * @sizeOf(pet_mod.Part) <= geom.len;
+                            if (mats_ok and model.parts.len > 0) {
+                                @memcpy(geom[0 .. model.verts.len * @sizeOf(pet_mod.Vert)], std.mem.sliceAsBytes(model.verts));
+                                @memcpy(geom[idx_off..][0 .. model.indices.len * 4], std.mem.sliceAsBytes(model.indices));
+                                @memcpy(geom[parts_off..][0 .. model.parts.len * @sizeOf(pet_mod.Part)], std.mem.sliceAsBytes(model.parts));
+
+                                const tex_region = shm_slice[ipc.PET_TEX_OFFSET .. ipc.PET_TEX_OFFSET + ipc.PET_TEX_BYTES];
+                                var tex_off: usize = 0;
+                                const nmat = @min(model.materials.len, ipc.PET_MAX_MATS);
+                                pet_tex_count = @intCast(nmat);
+                                for (model.materials[0..nmat], 0..) |*m, mi| {
+                                    pet_unlit[mi] = @intFromBool(m.unlit);
+                                    if (m.tex_w == 0 or m.rgba.len == 0) continue;
+                                    const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
+                                    if (bytes > tex_region.len - tex_off) continue;
+                                    const flipped = gl_mod.flipRgbaRows(gpa, m.rgba, m.tex_w, m.tex_h) catch continue;
+                                    defer gpa.free(flipped);
+                                    @memcpy(tex_region[tex_off..][0..bytes], flipped[0..bytes]);
+                                    pet_tex_w[mi] = m.tex_w;
+                                    pet_tex_h[mi] = m.tex_h;
+                                    pet_tex_off[mi] = @intCast(tex_off);
+                                    tex_off += bytes;
+                                }
+                                self.pet_synced_version = pet_version;
+                                self.pet_synced = true;
+                            }
+                        }
+
+                        const mats_dst: [*]f32 = @ptrCast(@alignCast(shm_slice.ptr + ipc.PET_MATS_OFFSET));
+                        for (0..bone_n) |i| {
+                            @memcpy(mats_dst[i * 16 ..][0..16], &l.pet_mvp[i]);
+                            @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &l.pet_nrm[i]);
+                        }
+                    }
+                }
+            }
+        }
+
         self.frame_seq +%= 1;
         const msg = ipc.ParentMsg{
             .tag = .render,
@@ -768,6 +866,21 @@ pub const SubsurfaceDmabuf = struct {
             .instance_count = @intCast(inst_n),
             .gen = self.gen,
             .frame_seq = self.frame_seq,
+            .pet_version = pet_version,
+            .pet_tex_count = pet_tex_count,
+            .pet_vert_count = pet_vert_count,
+            .pet_idx_count = pet_idx_count,
+            .pet_part_count = pet_part_count,
+            .pet_bone_count = pet_bone_count,
+            .pet_x = pet_x,
+            .pet_y = pet_y,
+            .pet_w = pet_w,
+            .pet_h = pet_h,
+            .pet_accent = pet_accent,
+            .pet_tex_w = pet_tex_w,
+            .pet_tex_h = pet_tex_h,
+            .pet_tex_off = pet_tex_off,
+            .pet_unlit = pet_unlit,
         };
         ipc.sendMsg(self.sock_fd, std.mem.asBytes(&msg), &.{}) catch {
             self.failFallback();
@@ -840,6 +953,8 @@ pub const SubsurfaceDmabuf = struct {
         self.in_flight = false;
         self.pending_render = false;
         self.atlas_synced_size = 0;
+        self.pet_synced_version = 0;
+        self.pet_synced = false;
     }
 
     pub fn deinit(self: *Self) void {

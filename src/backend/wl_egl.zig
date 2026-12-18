@@ -17,6 +17,7 @@ const EGL_RED_SIZE: c_int = 0x3024;
 const EGL_GREEN_SIZE: c_int = 0x3023;
 const EGL_BLUE_SIZE: c_int = 0x3022;
 const EGL_ALPHA_SIZE: c_int = 0x3021;
+const EGL_DEPTH_SIZE: c_int = 0x3025;
 const EGL_RENDERABLE_TYPE: c_int = 0x3040;
 const EGL_SURFACE_TYPE: c_int = 0x3033;
 const EGL_WINDOW_BIT: c_int = 0x0004;
@@ -129,6 +130,11 @@ const EglFns = struct {
             .texParameteri = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).texParameteri), "glTexParameteri"),
             .texImage2D = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).texImage2D), "glTexImage2D"),
             .texSubImage2D = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).texSubImage2D), "glTexSubImage2D"),
+            .uniform3f = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).uniform3f), "glUniform3f"),
+            .uniformMatrix4fv = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).uniformMatrix4fv), "glUniformMatrix4fv"),
+            .drawElements = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).drawElements), "glDrawElements"),
+            .depthFunc = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthFunc), "glDepthFunc"),
+            .depthMask = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthMask), "glDepthMask"),
         };
     }
 
@@ -247,6 +253,7 @@ pub const SubsurfaceGl = struct {
             EGL_GREEN_SIZE,      8,
             EGL_BLUE_SIZE,       8,
             EGL_ALPHA_SIZE,      8,
+            EGL_DEPTH_SIZE,      24,
             EGL_NONE,
         };
         var egl_cfg: ?*anyopaque = null;
@@ -350,6 +357,7 @@ pub const SubsurfaceGl = struct {
             app_fn(extra.ptr, ren.gpa, &ren.instances) catch {};
         }
         ren.submitInstances(ren.instances.items, w, h);
+        ren.drawPetLayers(layers, px, py, cw, ch, w, h);
         _ = fns.eglSwapBuffers(dpy, surf);
         self.has_drawn = layers.len > 0 or has_extra;
     }

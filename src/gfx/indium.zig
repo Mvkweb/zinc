@@ -12,6 +12,7 @@ const std = @import("std");
 const config_mod = @import("../config.zig");
 const motion_mod = @import("../render/motion.zig");
 const base64_mod = @import("../util/base64.zig");
+const pet_mod = @import("pet.zig");
 
 pub const CaptureMode = enum(u8) {
     none = 0,
@@ -134,6 +135,20 @@ pub const DrawOp = union(enum) {
         py: i32 = 0,
         strength: f32 = 0.7,
     },
+    /// 3D pet mesh viewport (geometry uploaded via `I;p` chunks, pose via
+    /// this op and/or `I;P` updates; animated locally at vsync in zinc).
+    mesh: struct {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        yaw_deg: f32 = 180,
+        pitch_deg: f32 = 0,
+        zoom: f32 = 1,
+        accent_rgb: u32 = 0x7E8AFF,
+        anim_buf: [24]u8 = @splat(0),
+        anim_len: u8 = 0,
+    },
     /// 1:1 dither-sdk animated switch row rendered locally at monitor vsync.
     switch_toggle: struct {
         x: i32,
@@ -236,6 +251,27 @@ pub const Layer = struct {
     bitmap_h: u16 = 0,
     bitmap_dirty: bool = true,
 
+    /// --- 3D pet (mesh op) state -------------------------------------------
+    /// Geometry arrives as `I;p` base64 chunks into `pet_blob`, decodes to
+    /// `pet_model`, and animates locally (`pet_player`) at vsync — zero PTY
+    /// traffic per frame. `pet_mvp`/`pet_nrm` are refreshed by the registry
+    /// step (and on demand by the CPU rasterizer).
+    pet_blob: std.ArrayList(u8) = .empty,
+    pet_blob_total: usize = 0,
+    pet_model: ?pet_mod.Model = null,
+    pet_player: pet_mod.Player = .{},
+    pet_view: ?PetView = null,
+    /// Pending anim request awaiting model install: null = none
+    /// requested (install defaults idle/first), non-null = requested
+    /// (empty slice = rest pose), freed on consume.
+    pet_pending_anim: ?[]u8 = null,
+    pet_world: []pet_mod.Mat4 = &.{},
+    pet_mvp: []pet_mod.Mat4 = &.{},
+    pet_nrm: []pet_mod.Mat4 = &.{},
+    pet_depth: []f32 = &.{}, // CPU rasterizer scratch (wayland.zig)
+    pet_version: u32 = 0,
+    pet_gpu_dirty: bool = true,
+
     /// Previous frame's drawn screen bounding box (including shadow margin)
     /// for surgical base-grid dirtying.
     last_drawn: bool = false,
@@ -248,6 +284,13 @@ pub const Layer = struct {
         self.ops.deinit(gpa);
         self.text_pool.deinit(gpa);
         if (self.bitmap.len > 0) gpa.free(self.bitmap);
+        self.pet_blob.deinit(gpa);
+        if (self.pet_model) |*m| m.deinit(gpa);
+        if (self.pet_pending_anim) |pending| gpa.free(pending);
+        if (self.pet_world.len > 0) gpa.free(self.pet_world);
+        if (self.pet_mvp.len > 0) gpa.free(self.pet_mvp);
+        if (self.pet_nrm.len > 0) gpa.free(self.pet_nrm);
+        if (self.pet_depth.len > 0) gpa.free(self.pet_depth);
         self.* = undefined;
     }
 
@@ -268,6 +311,13 @@ pub const Layer = struct {
         const end = @min(self.text_pool.items.len, @as(usize, off) + len);
         return self.text_pool.items[off..end];
     }
+};
+
+pub const PetView = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
 };
 
 pub const PendingDamage = struct {
@@ -334,6 +384,9 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
             for (self.layers.items) |*l| {
                 if (l.bitmap_dirty or l.exiting or !l.motion.settled() or l.fx_active) return false;
                 for (l.sw_active) |act| if (act) return false;
+                if (l.pet_model) |*m| {
+                    if (l.pet_player.active(m)) return false;
+                }
             }
             return true;
         }
@@ -350,6 +403,113 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 if (l.id == id) return l;
             }
             return null;
+        }
+
+        /// Topmost pet layer for single-pet GPU transports (zinc-gpu SHM
+        /// holds one pet). The CPU rasterizer draws every pet layer.
+        pub fn petGpuLayer(self: *Self) ?*Layer {
+            var best: ?*Layer = null;
+            for (self.layers.items) |*l| {
+                if (l.pet_model == null or l.pet_view == null) continue;
+                if (best == null or l.z >= best.?.z) best = l;
+            }
+            return best;
+        }
+
+        pub fn petSetAnim(self: *Self, l: *Layer, name: []const u8) void {
+            if (l.pet_model) |*model| {
+                if (name.len == 0) {
+                    // Mesh-op rest request (pose ops never call with ""):
+                    // seat the rest pose immediately, no crossfade.
+                    l.pet_player.selectInitialAnim(model, null);
+                    if (l.pet_pending_anim) |pending| {
+                        self.gpa.free(pending);
+                        l.pet_pending_anim = null;
+                    }
+                    return;
+                }
+                if (model.findAnim(name) != null) {
+                    if (l.pet_pending_anim) |pending| {
+                        self.gpa.free(pending);
+                        l.pet_pending_anim = null;
+                    }
+                    _ = l.pet_player.setAnimName(model, name);
+                    return;
+                }
+            }
+            const dup = self.gpa.dupe(u8, name) catch return;
+            if (l.pet_pending_anim) |pending| self.gpa.free(pending);
+            l.pet_pending_anim = dup;
+        }
+
+        /// Refresh world/MVP/normal matrices from the current player pose.
+        pub fn petEnsureMats(self: *Self, l: *Layer) void {
+            _ = self;
+            const model = &(l.pet_model orelse return);
+            if (l.pet_world.len != model.bones.len) return;
+            const aspect: f32 = if (l.pet_view) |v| blk: {
+                if (v.h <= 0) break :blk 1.0;
+                break :blk @as(f32, @floatFromInt(v.w)) / @as(f32, @floatFromInt(v.h));
+            } else 1.0;
+            l.pet_player.computeMats(model, aspect, l.pet_world, l.pet_mvp, l.pet_nrm);
+        }
+
+        fn petFinishUpload(self: *Self, l: *Layer) void {
+            var model = pet_mod.decodeBlob(self.gpa, l.pet_blob.items[0..l.pet_blob_total]) catch {
+                l.pet_blob.clearRetainingCapacity();
+                l.pet_blob_total = 0;
+                return;
+            };
+            if (l.pet_model) |*old| old.deinit(self.gpa);
+            // Per-anim envelopes for clip-free framing are derived locally
+            // from the geometry/anims (not carried on the wire), so the
+            // blob format stays v1.
+            model.computeFitBounds(self.gpa);
+            l.pet_model = model;
+            l.pet_blob.clearRetainingCapacity();
+            l.pet_blob_total = 0;
+
+            if (l.pet_world.len > 0) self.gpa.free(l.pet_world);
+            if (l.pet_mvp.len > 0) self.gpa.free(l.pet_mvp);
+            if (l.pet_nrm.len > 0) self.gpa.free(l.pet_nrm);
+            l.pet_world = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
+            l.pet_mvp = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
+            l.pet_nrm = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
+
+            const keep = l.pet_player;
+            l.pet_player = .{
+                .yaw_deg = keep.yaw_deg,
+                .pitch_deg = keep.pitch_deg,
+                .spin = keep.spin,
+                .spin_speed_deg = keep.spin_speed_deg,
+                .zoom = keep.zoom,
+                .accent_rgb = keep.accent_rgb,
+            };
+            if (l.pet_pending_anim) |pending| {
+                defer {
+                    self.gpa.free(pending);
+                    l.pet_pending_anim = null;
+                }
+                if (pending.len == 0) {
+                    // Explicit rest request from the mesh op.
+                    l.pet_player.selectInitialAnim(&model, null);
+                } else if (model.findAnim(pending)) |ai| {
+                    l.pet_player.selectInitialAnim(&model, ai);
+                } else if (model.findAnim("idle")) |ai| {
+                    l.pet_player.selectInitialAnim(&model, ai);
+                } else {
+                    l.pet_player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
+                }
+            } else if (model.findAnim("idle")) |ai| {
+                l.pet_player.selectInitialAnim(&model, ai);
+            } else {
+                l.pet_player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
+            }
+            l.pet_version +%= 1;
+            l.pet_gpu_dirty = true;
+            l.bitmap_dirty = true;
+            self.dirty = true;
+            self.petEnsureMats(l);
         }
 
         /// Step all layer animations to `now_ms`. Any layer finishing its
@@ -381,6 +541,14 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                     l.bitmap_dirty = true;
                     if (l.sw_elapsed_ms[si] >= 260.0) {
                         act.* = false;
+                    }
+                }
+                if (l.pet_model) |*model| {
+                    if (l.pet_player.active(model)) {
+                        l.pet_player.step(model, dt_ms / 1000.0);
+                        self.petEnsureMats(l);
+                        l.bitmap_dirty = true;
+                        l.pet_gpu_dirty = true;
                     }
                 }
                 if (l.exiting and l.motion.settled()) {
@@ -455,6 +623,94 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                     }
                 }
                 if (has_id) self.deleteLayer(id, exit_kind, dur_ms);
+                return true;
+            }
+            if (std.mem.eql(u8, cmd_tok, "p")) {
+                // Pet blob chunk: p;id=N;of=N;tot=N;data=<base64>
+                var id: u16 = 0;
+                var has_id = false;
+                var of: usize = 0;
+                var tot: usize = 0;
+                var data_b64: []const u8 = &.{};
+                while (tok_it.next()) |kv| {
+                    const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
+                    const k = kv[0..eq];
+                    const v = kv[eq + 1 ..];
+                    if (std.mem.eql(u8, k, "id")) {
+                        id = std.fmt.parseInt(u16, v, 10) catch continue;
+                        has_id = true;
+                    } else if (std.mem.eql(u8, k, "of")) {
+                        of = std.fmt.parseInt(usize, v, 10) catch of;
+                    } else if (std.mem.eql(u8, k, "tot")) {
+                        tot = std.fmt.parseInt(usize, v, 10) catch tot;
+                    } else if (std.mem.eql(u8, k, "data")) {
+                        data_b64 = v;
+                    }
+                }
+                if (!has_id or tot == 0 or tot > 8 * 1024 * 1024 or data_b64.len == 0) return false;
+                const l = self.findLayer(id) orelse return false;
+                const max_dec = base64_mod.decodedLen(data_b64.len);
+                if (max_dec == 0 or max_dec > 256 * 1024) return false;
+                const scratch = self.gpa.alloc(u8, max_dec) catch return false;
+                defer self.gpa.free(scratch);
+                const n = base64_mod.decode(scratch, data_b64) catch return false;
+                if (of + n > tot) return false;
+                const need = of + n;
+                if (l.pet_blob.items.len < need) {
+                    const old_len = l.pet_blob.items.len;
+                    l.pet_blob.resize(self.gpa, need) catch return false;
+                    @memset(l.pet_blob.items[old_len..need], 0);
+                }
+                @memcpy(l.pet_blob.items[of..need], scratch[0..n]);
+                l.pet_blob_total = tot;
+                if (need >= tot and l.pet_blob.items.len >= tot) {
+                    self.petFinishUpload(l);
+                }
+                return true;
+            }
+            if (std.mem.eql(u8, cmd_tok, "P")) {
+                // Pet pose: P;id=N;anim=name;yaw=F;pitch=F;zoom=F;accent=hex;spin=0|1
+                var id: u16 = 0;
+                var has_id = false;
+                var anim_name: []const u8 = &.{};
+                var yaw: ?f32 = null;
+                var pitch: ?f32 = null;
+                var zoom: ?f32 = null;
+                var accent: ?u32 = null;
+                var spin: ?bool = null;
+                while (tok_it.next()) |kv| {
+                    const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
+                    const k = kv[0..eq];
+                    const v = kv[eq + 1 ..];
+                    if (std.mem.eql(u8, k, "id")) {
+                        id = std.fmt.parseInt(u16, v, 10) catch continue;
+                        has_id = true;
+                    } else if (std.mem.eql(u8, k, "anim")) {
+                        anim_name = v;
+                    } else if (std.mem.eql(u8, k, "yaw")) {
+                        yaw = std.fmt.parseFloat(f32, v) catch null;
+                    } else if (std.mem.eql(u8, k, "pitch")) {
+                        pitch = std.fmt.parseFloat(f32, v) catch null;
+                    } else if (std.mem.eql(u8, k, "zoom")) {
+                        zoom = std.fmt.parseFloat(f32, v) catch null;
+                    } else if (std.mem.eql(u8, k, "accent")) {
+                        accent = std.fmt.parseInt(u32, v, 16) catch null;
+                    } else if (std.mem.eql(u8, k, "spin")) {
+                        spin = !std.mem.eql(u8, v, "0");
+                    }
+                }
+                if (!has_id) return false;
+                const l = self.findLayer(id) orelse return false;
+                if (yaw) |v| l.pet_player.yaw_deg = v;
+                if (pitch) |v| l.pet_player.pitch_deg = std.math.clamp(v, -85, 85);
+                if (zoom) |v| l.pet_player.zoom = std.math.clamp(v, 0.1, 8);
+                if (accent) |v| l.pet_player.accent_rgb = v & 0xFFFFFF;
+                if (spin) |v| l.pet_player.spin = v;
+                if (anim_name.len > 0) self.petSetAnim(l, anim_name);
+                self.petEnsureMats(l);
+                l.bitmap_dirty = true;
+                l.pet_gpu_dirty = true;
+                self.dirty = true;
                 return true;
             }
             if (std.mem.eql(u8, cmd_tok, "s")) {
@@ -770,6 +1026,20 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
             if (spec.has_ops) {
                 self.parseOps(l, ops_raw);
                 l.bitmap_dirty = true;
+                for (l.ops.items) |op| {
+                    if (op == .mesh) {
+                        const m = op.mesh;
+                        l.pet_view = .{ .x = m.x, .y = m.y, .w = m.w, .h = m.h };
+                        l.pet_player.yaw_deg = m.yaw_deg;
+                        l.pet_player.pitch_deg = std.math.clamp(m.pitch_deg, -85, 85);
+                        l.pet_player.zoom = std.math.clamp(m.zoom, 0.1, 8);
+                        l.pet_player.accent_rgb = m.accent_rgb & 0xFFFFFF;
+                        // Mesh ops always carry anim intent: "" = rest.
+                        self.petSetAnim(l, m.anim_buf[0..m.anim_len]);
+                        self.petEnsureMats(l);
+                        l.pet_gpu_dirty = true;
+                    }
+                }
             }
             self.dirty = true;
         }
@@ -796,6 +1066,7 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                     'T' => self.parseTextOp(l, op_str[2..]),
                     'K' => if (parseClipSet(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
                     'F' => if (parseDitherFx(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
+                    'M' => if (parseMeshOp(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
                     'W' => if (parseSwitchToggle(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
                     else => {},
                 }
@@ -1009,6 +1280,35 @@ fn parseDitherFx(rest: []const u8) ?DrawOp {
         .px = px,
         .py = py,
         .strength = str,
+    } };
+}
+
+fn parseMeshOp(rest: []const u8) ?DrawOp {
+    // M,x,y,w,h,yaw,pitch,zoom,accent_hex,anim
+    var it = std.mem.splitScalar(u8, rest, ',');
+    const x = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    const y = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    const w = std.fmt.parseInt(i32, it.next() orelse "0", 10) catch 0;
+    const h = std.fmt.parseInt(i32, it.next() orelse "0", 10) catch 0;
+    const yaw = std.fmt.parseFloat(f32, it.next() orelse "180") catch 180;
+    const pitch = std.fmt.parseFloat(f32, it.next() orelse "0") catch 0;
+    const zoom = std.fmt.parseFloat(f32, it.next() orelse "1") catch 1;
+    const accent = std.fmt.parseInt(u32, it.next() orelse "7e8aff", 16) catch 0x7E8AFF;
+    const anim = it.next() orelse "";
+    var buf: [24]u8 = @splat(0);
+    const n = @min(anim.len, buf.len);
+    @memcpy(buf[0..n], anim[0..n]);
+    return .{ .mesh = .{
+        .x = x,
+        .y = y,
+        .w = w,
+        .h = h,
+        .yaw_deg = yaw,
+        .pitch_deg = pitch,
+        .zoom = zoom,
+        .accent_rgb = accent,
+        .anim_buf = buf,
+        .anim_len = @intCast(n),
     } };
 }
 

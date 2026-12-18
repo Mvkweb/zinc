@@ -13,8 +13,30 @@ pub const ATLAS_OFFSET: usize = 0;
 pub const ATLAS_MAX_BYTES: usize = 3 * 1024 * 1024;
 pub const COLOR_ATLAS_OFFSET: usize = ATLAS_MAX_BYTES;
 pub const COLOR_ATLAS_BYTES: usize = 256 * 256 * 4;
-pub const INSTANCES_OFFSET: usize = COLOR_ATLAS_OFFSET + COLOR_ATLAS_BYTES;
+/// 3D pet GPU regions (single pet, see wl_dmabuf sender):
+/// PET_TEX: per-material RGBA, rows bottom-first (GL order), offsets in
+/// ParentMsg.pet_tex_off. PET_GEOM: verts, then indices, then parts
+/// (offsets via helpers below). PET_MATS: bone MVP[] then normal[].
+pub const PET_TEX_OFFSET: usize = COLOR_ATLAS_OFFSET + COLOR_ATLAS_BYTES;
+pub const PET_TEX_BYTES: usize = 1024 * 1024;
+pub const PET_GEOM_OFFSET: usize = PET_TEX_OFFSET + PET_TEX_BYTES;
+pub const PET_GEOM_BYTES: usize = 1024 * 1024;
+pub const PET_MATS_OFFSET: usize = PET_GEOM_OFFSET + PET_GEOM_BYTES;
+pub const PET_MATS_BYTES: usize = 64 * 1024;
+pub const PET_MAX_BONES: usize = 64;
+pub const PET_MAX_MATS: usize = 4;
+pub const INSTANCES_OFFSET: usize = PET_MATS_OFFSET + PET_MATS_BYTES;
 pub const MAX_INSTANCES: usize = (SHM_SIZE - INSTANCES_OFFSET) / @sizeOf(gl_mod.Instance);
+
+pub fn petGeomIndicesOffset(vert_count: usize) usize {
+    const bytes = vert_count * 32; // pet.Vert: pos3+norm3+uv2 f32
+    return (bytes + 7) & ~@as(usize, 7);
+}
+
+pub fn petGeomPartsOffset(vert_count: usize, idx_count: usize) usize {
+    const bytes = petGeomIndicesOffset(vert_count) + idx_count * 4;
+    return (bytes + 7) & ~@as(usize, 7);
+}
 
 pub const MAX_SLOTS: usize = 3;
 pub const MAX_PLANES: usize = 4;
@@ -45,6 +67,23 @@ pub const ParentMsg = extern struct {
     mod_count: u32 = 0,
     frame_seq: u64 = 0,
     dev_id: u64 = 0,
+    // 3D pet (single-pet GPU path). pet_version changes => re-upload
+    // geometry/textures from SHM pet regions; matrices upload every frame.
+    pet_version: u32 = 0,
+    pet_tex_count: u32 = 0,
+    pet_vert_count: u32 = 0,
+    pet_idx_count: u32 = 0,
+    pet_part_count: u32 = 0,
+    pet_bone_count: u32 = 0,
+    pet_x: i32 = 0,
+    pet_y: i32 = 0,
+    pet_w: i32 = 0,
+    pet_h: i32 = 0,
+    pet_accent: u32 = 0,
+    pet_tex_w: [PET_MAX_MATS]u32 = @splat(0),
+    pet_tex_h: [PET_MAX_MATS]u32 = @splat(0),
+    pet_tex_off: [PET_MAX_MATS]u32 = @splat(0),
+    pet_unlit: [PET_MAX_MATS]u32 = @splat(0),
     mods: [MAX_MODS]u64 = @splat(0),
 };
 

@@ -168,6 +168,7 @@ const scrollbar_mod = @import("../render/scrollbar.zig");
 const placeholder_mod = @import("../gfx/placeholder.zig");
 const kitty_mod = @import("../gfx/kitty.zig");
 const indium_mod = @import("../gfx/indium.zig");
+const pet_mod = @import("../gfx/pet.zig");
 const pool_mod = @import("../gfx/image_pool.zig");
 const search_mod = @import("../term/search.zig");
 const filelink_mod = @import("../term/filelink.zig");
@@ -2187,6 +2188,25 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                         const a: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(ln.op)) * cov));
                                         if (a == 0) continue;
                                         l.bitmap[row_off + @as(usize, @intCast(xx))] = software.blendPremult(l.bitmap[row_off + @as(usize, @intCast(xx))], software.premult(ln.rgb, a));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .mesh => |m| {
+                        if (cfg.indium) {
+                            if (l.pet_model) |*model| {
+                                self.ctx.indium.petEnsureMats(l);
+                                const inside = m.x >= 0 and m.y >= 0 and m.w > 0 and m.h > 0 and
+                                    m.x + m.w <= @as(i32, @intCast(W)) and m.y + m.h <= @as(i32, @intCast(H));
+                                if (inside and l.pet_mvp.len == model.bones.len and l.pet_nrm.len == model.bones.len) {
+                                    const need = @as(usize, @intCast(m.w)) * @as(usize, @intCast(m.h));
+                                    if (l.pet_depth.len < need) {
+                                        if (l.pet_depth.len > 0) self.gpa.free(l.pet_depth);
+                                        l.pet_depth = self.gpa.alloc(f32, need) catch &.{};
+                                    }
+                                    if (l.pet_depth.len >= need) {
+                                        pet_mod.renderSoftware(model, l.pet_mvp, l.pet_nrm, l.bitmap, W, m.x, m.y, m.w, m.h, l.pet_depth, .{ .accent_rgb = l.pet_player.accent_rgb });
                                     }
                                 }
                             }

@@ -28,6 +28,8 @@ Indium (`zinc-gpu` + `indium/`) is the GPU overlay engine behind Zinc's `Esc` / 
 
 Normally `zinc` only uses CPU shared memory with no OpenGL driver loaded. When an overlay or the settings menu opens, it spawns `zinc-gpu` (DMA-BUF + GLES 3.0) on a Wayland subsurface and kills it again as soon as it closes. Falls back to `ZINC_INDIUM_EGL=1` or `ZINC_INDIUM_CPU=1` if needed.
 
+**flakefetch** (companion program, separate repo: https://github.com/Mvkweb/flakefetch) showcases the 3D side of Indium: run `flakefetch` inside Zinc for a fastfetch-style panel with a live animated 3D Blockbench pet floating beside it. Zinc's part is the server side — the `|M` mesh op, `ZPK1` pet upload decoding, vsync skeletal animation evaluation, and GLES/CPU rendering; the client program (loaders, layout, `--print`/`--shot` modes) lives in its own repo.
+
 <details>
 <summary><b>Default configuration (<code>~/.config/zinc/config</code>)</b></summary>
 
