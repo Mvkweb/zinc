@@ -458,6 +458,41 @@ fn projectedHalfExtents(rot: Mat4, half: Vec3) Vec3 {
     };
 }
 
+/// Normal matrix for `m`: upper 3x3 = inverse-transpose of m's linear
+/// part (cofactor matrix / determinant), translation zeroed. Correct
+/// for rotations (reduces to the rotation itself), uniform and
+/// nonuniform scale, and reflection (det sign included). Consumers
+/// normalize the result, so magnitude is irrelevant. Singular or
+/// near-singular input (|det| < 1e-12, e.g. authored zero scale)
+/// falls back to identity — always finite, never NaN/Inf.
+fn normalMatrix(m: Mat4) Mat4 {
+    // m[r][c] lives at m[c*4+r] (column-major). Cofactors C[r][c]:
+    const c00 = m[5] * m[10] - m[9] * m[6];
+    const c01 = -(m[1] * m[10] - m[9] * m[2]);
+    const c02 = m[1] * m[6] - m[5] * m[2];
+    const c10 = -(m[4] * m[10] - m[8] * m[6]);
+    const c11 = m[0] * m[10] - m[8] * m[2];
+    const c12 = -(m[0] * m[6] - m[4] * m[2]);
+    const c20 = m[4] * m[9] - m[8] * m[5];
+    const c21 = -(m[0] * m[9] - m[8] * m[1]);
+    const c22 = m[0] * m[5] - m[4] * m[1];
+    const det = m[0] * c00 + m[4] * c01 + m[8] * c02;
+    var out = matIdentity();
+    if (@abs(det) < 1e-12) return out;
+    const inv = 1.0 / det;
+    // out[c*4+r] = C[r][c] * inv (inverse-transpose = cofactor/det).
+    out[0] = c00 * inv;
+    out[1] = c10 * inv;
+    out[2] = c20 * inv;
+    out[4] = c01 * inv;
+    out[5] = c11 * inv;
+    out[6] = c21 * inv;
+    out[8] = c02 * inv;
+    out[9] = c12 * inv;
+    out[10] = c22 * inv;
+    return out;
+}
+
 // ------------------------------------------------------------ anim sampling
 
 fn catmullRom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) f32 {
@@ -856,7 +891,7 @@ fn frameWithBounds(
     const n = @min(model.bones.len, @min(world.len, @min(mvp_out.len, nrm_out.len)));
     for (0..n) |i| {
         mvp_out[i] = matMul(vp, world[i]);
-        nrm_out[i] = matMul(rot_about, world[i]);
+        nrm_out[i] = normalMatrix(matMul(rot_about, world[i]));
     }
 }
 
@@ -2394,4 +2429,55 @@ test "player framing expands instantly and contracts gradually" {
     for (0..400) |_| p.step(&model, 0.05);
     try std.testing.expect(approx(p.frame_max[1], 10));
     try std.testing.expect(p.frame_min[1] == model.anims[0].fit_min[1]);
+}
+
+test "normalMatrix preserves perpendicularity under composed transforms" {
+    // Invariant: for n . t == 0, (N n) . (M t) == 0 where
+    // N = inverse-transpose(M). Checked independently of the
+    // cofactor implementation.
+    const mats = [_]Mat4{
+        eulerZYXdeg(20, 30, 40),
+        matMul(eulerZYXdeg(0, 30, 0), matMul(matScale(3), eulerZYXdeg(15, 0, 0))),
+        // Parent nonuniform scale + child rotation (shear case):
+        matMul(matMul(matTranslation(1, 2, 3), .{ 2, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1.5, 0, 0, 0, 0, 1 }), eulerZYXdeg(25, -40, 10)),
+        // Reflection (negative determinant):
+        matMul(.{ -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, eulerZYXdeg(10, 70, 0)),
+    };
+    const pairs = [_][2]Vec3{
+        .{ .{ 1, 0, 0 }, .{ 0, 1, 0 } },
+        .{ .{ 1, 0, 0 }, .{ 0, 0, 1 } },
+        .{ .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+        .{ normalize3(.{ 1, 1, 0 }), normalize3(.{ 1, -1, 0 }) },
+    };
+    for (mats) |m| {
+        const nm = normalMatrix(m);
+        for (pairs) |pair| {
+            const nn = transformDir(nm, pair[0]);
+            const mt = transformDir(m, pair[1]);
+            const d = nn[0] * mt[0] + nn[1] * mt[1] + nn[2] * mt[2];
+            try std.testing.expect(@abs(d) < 1e-3);
+        }
+    }
+}
+
+test "normalMatrix rigid rotation preserves direction" {
+    const rot = eulerZYXdeg(0, 0, 90);
+    const nm = normalMatrix(rot);
+    const got = normalize3(transformDir(nm, .{ 1, 0, 0 }));
+    try std.testing.expect(approx(got[0], 0));
+    try std.testing.expect(approx(got[1], 1));
+    try std.testing.expect(approx(got[2], 0));
+}
+
+test "normalMatrix singular scale stays finite" {
+    const zero_scale = matMul(matScale(0), eulerZYXdeg(10, 20, 30));
+    const nm = normalMatrix(zero_scale);
+    for (nm) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    }
+    const partial = matMul(.{ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, eulerZYXdeg(0, 45, 0));
+    const nm2 = normalMatrix(partial);
+    for (nm2) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    }
 }
