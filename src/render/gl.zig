@@ -1760,6 +1760,14 @@ pub const PetGpu = struct {
     }
 };
 
+comptime {
+    // SHM/IPC geometry packing (gpu_ipc.petGeom*Offset) assumes these
+    // exact layouts; fail compilation loudly if the engine types move.
+    if (@sizeOf(pet_mod.Vert) != 32) @compileError("Unexpected pet vertex layout");
+    if (@sizeOf(pet_mod.Part) != 24) @compileError("Unexpected pet part layout");
+    if (@sizeOf(pet_mod.Mat4) != 64) @compileError("Unexpected pet matrix layout");
+}
+
 test "gl instance layout matches shader vec4 stride" {
     try std.testing.expectEqual(@as(usize, 144), @sizeOf(Instance));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(Instance, "rect"));
