@@ -228,6 +228,11 @@ pub const Model = struct {
     /// Rest bounds alone under-size animation extremes (idle hat swing,
     /// walk stride), which clipped against the mesh viewport in the live
     /// Indium path. `frameMatrices` fits the active anim's envelope.
+    ///
+    /// Sampling is approximate: uniform samples plus authored keyframe
+    /// times. Padding reduces framing changes but does not guarantee
+    /// containment between samples (fast excursions and interpolation
+    /// overshoot can exceed the sampled envelope).
     pub fn computeFitBounds(
         self: *Model,
         gpa: std.mem.Allocator,
@@ -295,9 +300,50 @@ pub const Model = struct {
                 );
             }
 
+            // Authored keyframe times: uniform sampling alone can
+            // miss a short excursion between samples. Budget-capped
+            // so pathological keyframe counts stay bounded.
+            var key_samples: usize = 0;
+            keys_loop: for (anim.tracks) |track| {
+                const channels = [_]?Channel{ track.position, track.rotation, track.scale };
+                for (channels) |maybe_ch| {
+                    const ch = maybe_ch orelse continue;
+                    for (ch.keys) |key| {
+                        if (key_samples >= 8192) break :keys_loop;
+                        const t = std.math.clamp(key.t, 0, len);
+                        evalWorld(self, @intCast(ai), t, null, 0, 1, world);
+                        unionPosed(self, world, &mn, &mx);
+                        key_samples += 1;
+                    }
+                }
+            }
+
             anim.fit_min = mn;
             anim.fit_max = mx;
         }
+    }
+
+    /// Derive rest bounds + height from the actual bone hierarchy:
+    /// evaluate the rest pose and union every part's world-space
+    /// vertices. Raw cube/bone-local bounds ignore parent transforms,
+    /// pivots, and rotations. Falls back to existing bounds/height
+    /// when no geometry contributes. Fallible (scratch alloc).
+    pub fn computeRestBounds(
+        self: *Model,
+        gpa: std.mem.Allocator,
+    ) std.mem.Allocator.Error!void {
+        if (self.bones.len == 0 or self.parts.len == 0 or self.verts.len == 0) return;
+        const world = try gpa.alloc(Mat4, self.bones.len);
+        defer gpa.free(world);
+        evalWorld(self, null, 0, null, 0, 1, world);
+        var mn: Vec3 = .{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32) };
+        var mx: Vec3 = .{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+        unionPosed(self, world, &mn, &mx);
+        if (!std.math.isFinite(mn[0]) or !std.math.isFinite(mx[0])) return;
+        self.bounds_min = mn;
+        self.bounds_max = mx;
+        const h = mx[1] - mn[1];
+        self.height = if (std.math.isFinite(h) and h >= 1.0) h else 24;
     }
 };
 
@@ -2175,7 +2221,7 @@ test "frameMatrices contains envelope corners in NDC at arbitrary angles" {
         // Degenerate flat box: zero depth extent.
         .{ .min = .{ -5, 0, 0 }, .max = .{ 5, 10, 0 }, .yaw = 30, .pitch = 15, .aspect = 1.0, .zoom = 1.0 },
         // Extreme zooms: Z containment must hold regardless of zoom.
-        // Zoom > 1 magnifies (XY intentionally crops); zoom < 1 shrinks. 
+        // Zoom > 1 magnifies (XY intentionally crops); zoom < 1 shrinks.
         .{ .min = .{ -6, 0, -20 }, .max = .{ 6, 20, 20 }, .yaw = 60, .pitch = -20, .aspect = 1.0, .zoom = 8.0, .check_xy = false },
         .{ .min = .{ -6, 0, -20 }, .max = .{ 6, 20, 20 }, .yaw = 60, .pitch = -20, .aspect = 1.0, .zoom = 0.1 },
     };
@@ -2206,4 +2252,44 @@ test "frameMatrices contains envelope corners in NDC at arbitrary angles" {
             }
         }
     }
+}
+
+test "computeRestBounds follows the bone hierarchy" {
+    const gpa = std.testing.allocator;
+
+    // Root at (10,2,0); child offset (5,0,0) rotated +90deg about Z.
+    // Child quad corners (0,0),(4,0),(4,3),(0,3) land at world
+    // (15,2),(15,6),(12,6),(12,2): bounds x[12,15] y[2,6] — raw
+    // bone-local bounds would wrongly report x[0,4] y[0,3].
+    var bones = [_]Bone{
+        .{ .name = "root", .parent = -1, .rest_pos = .{ 10, 2, 0 } },
+        .{ .name = "child", .parent = 0, .rest_pos = .{ 5, 0, 0 }, .rest_rot = .{ 0, 0, 90 } },
+    };
+    var verts = [_]Vert{
+        .{ .pos = .{ 0, 0, 0 }, .norm = .{ 0, 0, 1 }, .uv = .{ 0, 0 } },
+        .{ .pos = .{ 4, 0, 0 }, .norm = .{ 0, 0, 1 }, .uv = .{ 1, 0 } },
+        .{ .pos = .{ 4, 3, 0 }, .norm = .{ 0, 0, 1 }, .uv = .{ 1, 1 } },
+        .{ .pos = .{ 0, 3, 0 }, .norm = .{ 0, 0, 1 }, .uv = .{ 0, 1 } },
+    };
+    var indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
+    var parts = [_]Part{
+        .{ .bone = 1, .material = 0, .vert_start = 0, .vert_count = 4, .idx_start = 0, .idx_count = 6 },
+    };
+    var materials = [_]Material{.{}};
+
+    var model = Model{
+        .bones = bones[0..],
+        .verts = verts[0..],
+        .indices = indices[0..],
+        .parts = parts[0..],
+        .materials = materials[0..],
+    };
+
+    try model.computeRestBounds(gpa);
+
+    try std.testing.expect(approx(model.bounds_min[0], 12));
+    try std.testing.expect(approx(model.bounds_max[0], 15));
+    try std.testing.expect(approx(model.bounds_min[1], 2));
+    try std.testing.expect(approx(model.bounds_max[1], 6));
+    try std.testing.expect(approx(model.height, 4));
 }
