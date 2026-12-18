@@ -79,6 +79,14 @@ pub const ParentMsg = extern struct {
     pet_y: i32 = 0,
     pet_w: i32 = 0,
     pet_h: i32 = 0,
+    // Effective clip rect in window pixels (top-left origin), already
+    // intersected with layer clip + window by the producer. The mesh
+    // viewport (pet_x/y/w/h) stays whole; clipping is scissor-only.
+    pet_clip_x: i32 = 0,
+    pet_clip_y: i32 = 0,
+    pet_clip_w: i32 = 0,
+    pet_clip_h: i32 = 0,
+    pet_opacity: f32 = 1.0,
     pet_accent: u32 = 0,
     pet_tex_w: [PET_MAX_MATS]u32 = @splat(0),
     pet_tex_h: [PET_MAX_MATS]u32 = @splat(0),

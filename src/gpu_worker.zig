@@ -214,6 +214,7 @@ const EglGlesFns = struct {
         return .{
             .getString = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).getString), "glGetString"),
             .viewport = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).viewport), "glViewport"),
+            .scissor = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).scissor), "glScissor"),
             .clearColor = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).clearColor), "glClearColor"),
             .clear = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).clear), "glClear"),
             .enable = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).enable), "glEnable"),
@@ -744,7 +745,7 @@ pub fn main(init: std.process.Init) !void {
                 w.renderer.submitInstances(inst_ptr[0..inst_n], w.win_w, w.win_h);
                 if (msg.pet_w > 0 and msg.pet_h > 0 and msg.pet_bone_count > 0) {
                     w.syncPet(&msg, shm) catch {};
-                    w.renderer.drawPet(w.pet_mvp.items, w.pet_nrm.items, msg.pet_accent, msg.pet_x, msg.pet_y, msg.pet_w, msg.pet_h, w.win_w, w.win_h);
+                    w.renderer.drawPet(w.pet_mvp.items, w.pet_nrm.items, msg.pet_accent, msg.pet_opacity, msg.pet_x, msg.pet_y, msg.pet_w, msg.pet_h, msg.pet_clip_x, msg.pet_clip_y, msg.pet_clip_w, msg.pet_clip_h, w.win_w, w.win_h);
                 }
                 w.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 w.egl_fns.glFinish();

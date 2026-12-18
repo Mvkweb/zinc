@@ -899,6 +899,9 @@ fn frameWithBounds(
 
 pub const RenderOpts = struct {
     accent_rgb: u32 = 0x828EFF,
+    /// Layer opacity 0..1, applied to effective alpha AFTER the
+    /// texel-alpha cutout (mirrors the GLES u_opacity uniform).
+    opacity: f32 = 1.0,
 };
 
 const LIGHT_DIR: Vec3 = normalize3(.{ -0.42, 0.72, 0.66 });
@@ -1049,7 +1052,7 @@ pub fn renderSoftware(
                     const tg: f32 = @as(f32, @floatFromInt(texel[1])) / 255.0;
                     const tb: f32 = @as(f32, @floatFromInt(texel[2])) / 255.0;
                     const col = shadeTexel(tr, tg, tb, nrm_v, mat.unlit, opts.accent_rgb);
-                    const sa: f32 = @as(f32, @floatFromInt(texel[3])) / 255.0;
+                    const sa: f32 = (@as(f32, @floatFromInt(texel[3])) / 255.0) * std.math.clamp(opts.opacity, 0.0, 1.0);
 
                     const dst_idx: usize = @as(usize, @intCast(ry + py)) * stride + @as(usize, @intCast(rx + px));
                     if (dst_idx >= dst.len) continue;
@@ -2480,4 +2483,39 @@ test "normalMatrix singular scale stays finite" {
     for (nm2) |v| {
         try std.testing.expect(std.math.isFinite(v));
     }
+}
+
+test "software render opacity zero leaves destination unchanged" {
+    const gpa = std.testing.allocator;
+    var model = try testModel(gpa);
+    defer model.deinit(gpa);
+    try model.ensureDecoded(gpa);
+
+    var world: [1]Mat4 = undefined;
+    var mvp: [1]Mat4 = undefined;
+    var nrm: [1]Mat4 = undefined;
+    var player = Player{};
+    player.computeMats(&model, 1.0, &world, &mvp, &nrm);
+
+    const W: usize = 32;
+    const H: usize = 32;
+    const dst = try gpa.alloc(u32, W * H);
+    defer gpa.free(dst);
+    const depth = try gpa.alloc(f32, W * H);
+    defer gpa.free(depth);
+
+    @memset(dst, 0xFF202020);
+    @memset(depth, std.math.inf(f32));
+    renderSoftware(&model, &mvp, &nrm, dst, W, 0, 0, 32, 32, depth, .{ .opacity = 0 });
+    for (dst) |px| {
+        try std.testing.expectEqual(@as(u32, 0xFF202020), px);
+    }
+
+    @memset(depth, std.math.inf(f32));
+    renderSoftware(&model, &mvp, &nrm, dst, W, 0, 0, 32, 32, depth, .{ .opacity = 1 });
+    var changed = false;
+    for (dst) |px| {
+        if (px != 0xFF202020) changed = true;
+    }
+    try std.testing.expect(changed);
 }

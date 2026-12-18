@@ -56,6 +56,7 @@ pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 pub const GL_RENDERER: GLenum = 0x1F01;
 pub const GL_DEPTH_TEST: GLenum = 0x0B71;
 pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_LESS: GLenum = 0x0201; // GL_SCISSOR_TEST is defined above.
 pub const GL_DEPTH_BUFFER_BIT: GLenum = 0x0100;
 pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_UNSIGNED_INT: GLenum = 0x1405;
@@ -64,6 +65,7 @@ pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const Procs = struct {
     getString: *const fn (GLenum) callconv(.c) ?[*:0]const u8,
     viewport: *const fn (GLint, GLint, GLsizei, GLsizei) callconv(.c) void,
+    scissor: *const fn (GLint, GLint, GLsizei, GLsizei) callconv(.c) void,
     clearColor: *const fn (f32, f32, f32, f32) callconv(.c) void,
     clear: *const fn (GLenum) callconv(.c) void,
     enable: *const fn (GLenum) callconv(.c) void,
@@ -1359,15 +1361,20 @@ pub const Renderer = struct {
         bone_mvp: []const pet_mod.Mat4,
         bone_nrm: []const pet_mod.Mat4,
         accent_rgb: u32,
+        opacity: f32,
         rx: i32,
         ry: i32,
         rw: i32,
         rh: i32,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32,
         win_w: i32,
         win_h: i32,
     ) void {
         const p = &(self.pet orelse return);
-        p.draw(bone_mvp, bone_nrm, accent_rgb, rx, ry, rw, rh, win_w, win_h);
+        p.draw(bone_mvp, bone_nrm, accent_rgb, opacity, rx, ry, rw, rh, clip_x, clip_y, clip_w, clip_h, win_w, win_h);
     }
 
     /// In-process EGL path: find the topmost pet layer, upload on version
@@ -1435,10 +1442,11 @@ pub const Renderer = struct {
         vx1 = @min(vx1, win_w);
         vy1 = @min(vy1, win_h);
         if (vx1 <= vx0 or vy1 <= vy0) return;
-        // NOTE: matrices were framed for the full view rect; when clipped
-        // to a sub-rect the pet shifts with the viewport origin. Clients
-        // keep an unclipped pet layer, so this only affects exit anims.
-        self.drawPet(l.pet_mvp, l.pet_nrm, l.pet_player.accent_rgb, vx0, vy0, vx1 - vx0, vy1 - vy0, win_w, win_h);
+        // Matrices are framed for the FULL view rect: pass it whole as
+        // the viewport and let the scissor clip (never shrink the
+        // viewport to the visible part, which would rescale the pet).
+        const opacity: f32 = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0);
+        self.drawPet(l.pet_mvp, l.pet_nrm, l.pet_player.accent_rgb, opacity, rx, ry, view.w, view.h, vx0, vy0, vx1 - vx0, vy1 - vy0, win_w, win_h);
     }
 
     pub fn renderLayers(
@@ -1502,6 +1510,7 @@ const PET_FRAG_SRC: [:0]const u8 =
     \\uniform sampler2D u_tex;
     \\uniform vec3 u_accent;
     \\uniform float u_unlit;
+    \\uniform float u_opacity;
     \\out vec4 o_color;
     \\void main() {
     \\    vec4 t = texture(u_tex, v_uv);
@@ -1512,7 +1521,8 @@ const PET_FRAG_SRC: [:0]const u8 =
     \\    float diff = u_unlit > 0.5 ? 1.0 : 0.70 + 0.30 * ndl;
     \\    float rim = pow(1.0 - abs(N.z), 2.2) * 0.42;
     \\    vec3 col = t.rgb * diff + u_accent * rim * (1.0 - t.rgb);
-    \\    o_color = vec4(col * t.a, t.a);
+    \\    float alpha = t.a * u_opacity;
+    \\    o_color = vec4(col * alpha, alpha);
     \\}
 ;
 
@@ -1535,6 +1545,7 @@ pub const PetGpu = struct {
     u_tex: GLint = -1,
     u_accent: GLint = -1,
     u_unlit: GLint = -1,
+    u_opacity: GLint = -1,
     parts: std.ArrayList(pet_mod.Part) = .empty,
 
     fn compile(gl: Procs, kind: GLenum, src: [:0]const u8) !GLuint {
@@ -1575,6 +1586,7 @@ pub const PetGpu = struct {
         p.u_tex = gl.getUniformLocation(prog, "u_tex");
         p.u_accent = gl.getUniformLocation(prog, "u_accent");
         p.u_unlit = gl.getUniformLocation(prog, "u_unlit");
+        p.u_opacity = gl.getUniformLocation(prog, "u_opacity");
 
         var vao: GLuint = 0;
         gl.genVertexArrays(1, @ptrCast(&vao));
@@ -1669,19 +1681,29 @@ pub const PetGpu = struct {
         bone_mvp: []const pet_mod.Mat4,
         bone_nrm: []const pet_mod.Mat4,
         accent_rgb: u32,
+        opacity: f32,
         rx: i32,
         ry: i32,
         rw: i32,
         rh: i32,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32,
         win_w: i32,
         win_h: i32,
     ) void {
-        if (self.program == 0 or rw <= 0 or rh <= 0 or win_w <= 0 or win_h <= 0 or self.parts.items.len == 0) return;
+        if (self.program == 0 or rw <= 0 or rh <= 0 or clip_w <= 0 or clip_h <= 0 or win_w <= 0 or win_h <= 0 or self.parts.items.len == 0) return;
         const gl = self.gl;
-        // Screen rect is top-left origin; GL viewport is bottom-left.
+        // Screen rects are top-left origin; GL viewport/scissor are
+        // bottom-left. The viewport stays the FULL mesh rect (matrices
+        // were framed for it); only the scissor clips. Depth clear is
+        // scissor-constrained too.
         gl.viewport(rx, win_h - (ry + rh), rw, rh);
+        gl.enable(GL_SCISSOR_TEST);
+        gl.scissor(clip_x, win_h - (clip_y + clip_h), clip_w, clip_h);
         gl.enable(GL_DEPTH_TEST);
-        gl.depthFunc(GL_LEQUAL);
+        gl.depthFunc(GL_LESS); // matches CPU rasterizer (strict <)
         gl.depthMask(GL_TRUE);
         gl.clear(GL_DEPTH_BUFFER_BIT);
         gl.enable(GL_BLEND);
@@ -1693,6 +1715,7 @@ pub const PetGpu = struct {
             @as(f32, @floatFromInt((accent_rgb >> 8) & 0xFF)) / 255.0,
             @as(f32, @floatFromInt(accent_rgb & 0xFF)) / 255.0,
         );
+        gl.uniform1f(self.u_opacity, std.math.clamp(opacity, 0.0, 1.0));
         gl.activeTexture(GL_TEXTURE0);
         gl.uniform1i(self.u_tex, 0);
         gl.bindVertexArray(self.vao);
@@ -1713,6 +1736,7 @@ pub const PetGpu = struct {
         gl.bindVertexArray(0);
         gl.depthMask(GL_TRUE);
         gl.disable(GL_DEPTH_TEST);
+        gl.disable(GL_SCISSOR_TEST);
         gl.viewport(0, 0, win_w, win_h);
     }
 };

@@ -770,6 +770,11 @@ pub const SubsurfaceDmabuf = struct {
         var pet_y: i32 = 0;
         var pet_w: i32 = 0;
         var pet_h: i32 = 0;
+        var pet_clip_x: i32 = 0;
+        var pet_clip_y: i32 = 0;
+        var pet_clip_w: i32 = 0;
+        var pet_clip_h: i32 = 0;
+        var pet_opacity: f32 = 1.0;
         var pet_accent: u32 = 0;
         var pet_tex_w: [ipc.PET_MAX_MATS]u32 = @splat(0);
         var pet_tex_h: [ipc.PET_MAX_MATS]u32 = @splat(0);
@@ -806,10 +811,18 @@ pub const SubsurfaceDmabuf = struct {
                     vx1 = @min(vx1, w);
                     vy1 = @min(vy1, h);
                     if (vx1 > vx0 and vy1 > vy0) {
-                        pet_x = vx0;
-                        pet_y = vy0;
-                        pet_w = vx1 - vx0;
-                        pet_h = vy1 - vy0;
+                        // Full mesh viewport every frame; clipping is
+                        // scissor-only in the worker (matrices are
+                        // framed for the full view rect).
+                        pet_x = layer_x + view.x;
+                        pet_y = layer_y + view.y;
+                        pet_w = view.w;
+                        pet_h = view.h;
+                        pet_clip_x = vx0;
+                        pet_clip_y = vy0;
+                        pet_clip_w = vx1 - vx0;
+                        pet_clip_h = vy1 - vy0;
+                        pet_opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0);
 
                         if (!self.pet_synced or self.pet_synced_version != pet_version) {
                             const geom = shm_slice[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
@@ -876,6 +889,11 @@ pub const SubsurfaceDmabuf = struct {
             .pet_y = pet_y,
             .pet_w = pet_w,
             .pet_h = pet_h,
+            .pet_clip_x = pet_clip_x,
+            .pet_clip_y = pet_clip_y,
+            .pet_clip_w = pet_clip_w,
+            .pet_clip_h = pet_clip_h,
+            .pet_opacity = pet_opacity,
             .pet_accent = pet_accent,
             .pet_tex_w = pet_tex_w,
             .pet_tex_h = pet_tex_h,

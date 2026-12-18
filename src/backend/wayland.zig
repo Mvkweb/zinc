@@ -2206,7 +2206,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                         l.pet_depth = self.gpa.alloc(f32, need) catch &.{};
                                     }
                                     if (l.pet_depth.len >= need) {
-                                        pet_mod.renderSoftware(model, l.pet_mvp, l.pet_nrm, l.bitmap, W, m.x, m.y, m.w, m.h, l.pet_depth, .{ .accent_rgb = l.pet_player.accent_rgb });
+                                        pet_mod.renderSoftware(model, l.pet_mvp, l.pet_nrm, l.bitmap, W, m.x, m.y, m.w, m.h, l.pet_depth, .{ .accent_rgb = l.pet_player.accent_rgb, .opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0) });
                                     }
                                 }
                             }

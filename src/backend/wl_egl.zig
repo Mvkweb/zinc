@@ -91,6 +91,7 @@ const EglFns = struct {
         return .{
             .getString = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).getString), "glGetString"),
             .viewport = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).viewport), "glViewport"),
+            .scissor = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).scissor), "glScissor"),
             .clearColor = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).clearColor), "glClearColor"),
             .clear = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).clear), "glClear"),
             .enable = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).enable), "glEnable"),

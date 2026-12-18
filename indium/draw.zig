@@ -315,8 +315,12 @@ pub const DrawList = struct {
     }
 
     /// 3D pet mesh viewport op. Geometry/texture are uploaded separately
-    /// via `protocol.writePetChunk`; this op only places the viewport and
-    /// its initial pose. `anim` is a clip name or "" to keep the current.
+    /// via `protocol.writePetChunk`; this op places the viewport and
+    /// declares animation intent. `anim` is a clip name, or "" for the
+    /// rest pose. NOTE the asymmetry with pose updates
+    /// (`protocol.writePetPose`), where "" means "keep current": a mesh
+    /// op always carries intent, a pose op only carries changes. Do not
+    /// "normalize" the two.
     pub fn mesh(
         self: *DrawList,
         x: i32,
