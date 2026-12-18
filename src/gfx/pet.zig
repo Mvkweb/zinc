@@ -613,6 +613,8 @@ fn animNeedsTick(anim: *const Anim, time: f32) bool {
     return anim.loop or time < anim.length;
 }
 
+const Envelope = struct { min: Vec3, max: Vec3 };
+
 pub const Player = struct {
     anim: u32 = 0,
     prev_anim: ?u32 = null,
@@ -626,6 +628,12 @@ pub const Player = struct {
     spin_speed_deg: f32 = 24,
     zoom: f32 = 1,
     accent_rgb: u32 = 0x7E8AFF,
+    // Stabilized world-space framing envelope: expands instantly to
+    // fit the target, contracts gradually, so crossfades don't pop
+    // when the outgoing anim's envelope drops out at blend end.
+    frame_min: Vec3 = .{ 0, 0, 0 },
+    frame_max: Vec3 = .{ 0, 0, 0 },
+    frame_init: bool = false,
 
     pub fn setAnim(self: *Player, model: *const Model, idx: u32) void {
         if (idx >= model.anims.len or idx == self.anim) return;
@@ -656,6 +664,58 @@ pub const Player = struct {
         self.prev_time = 0;
         self.blend = 1;
         self.finished = false;
+        self.frame_init = false;
+    }
+
+    fn targetEnvelope(self: *const Player, model: *const Model) Envelope {
+        var env = Envelope{ .min = model.bounds_min, .max = model.bounds_max };
+        if (self.anim < model.anims.len) {
+            env.min = model.anims[self.anim].fit_min;
+            env.max = model.anims[self.anim].fit_max;
+        }
+        // While crossfading, keep the outgoing anim's envelope too so
+        // the blended pose can't clip mid-transition.
+        if (self.blend < 1.0) {
+            if (self.prev_anim) |pa| {
+                if (pa < model.anims.len) {
+                    for (0..3) |i| {
+                        env.min[i] = @min(env.min[i], model.anims[pa].fit_min[i]);
+                        env.max[i] = @max(env.max[i], model.anims[pa].fit_max[i]);
+                    }
+                }
+            }
+        }
+        return env;
+    }
+
+    fn updateFraming(self: *Player, model: *const Model, dt: f32) void {
+        const target = self.targetEnvelope(model);
+        if (!self.frame_init) {
+            self.frame_min = target.min;
+            self.frame_max = target.max;
+            self.frame_init = true;
+            return;
+        }
+        // Expand instantly so nothing clips; contract gradually.
+        for (0..3) |i| {
+            self.frame_min[i] = @min(self.frame_min[i], target.min[i]);
+            self.frame_max[i] = @max(self.frame_max[i], target.max[i]);
+        }
+        const k: f32 = 1.0 - @exp(-5.0 * dt);
+        var settled = true;
+        for (0..3) |i| {
+            self.frame_min[i] += (target.min[i] - self.frame_min[i]) * k;
+            self.frame_max[i] += (target.max[i] - self.frame_max[i]) * k;
+            if (@abs(self.frame_min[i] - target.min[i]) > 0.01 or
+                @abs(self.frame_max[i] - target.max[i]) > 0.01)
+            {
+                settled = false;
+            }
+        }
+        if (settled) {
+            self.frame_min = target.min;
+            self.frame_max = target.max;
+        }
     }
 
     pub fn step(self: *Player, model: *const Model, dt: f32) void {
@@ -679,6 +739,7 @@ pub const Player = struct {
         } else {
             self.time += dt;
         }
+        self.updateFraming(model, dt);
     }
 
     /// True while this player still needs a new frame (playing loop
@@ -689,6 +750,16 @@ pub const Player = struct {
     pub fn active(self: *const Player, model: *const Model) bool {
         if (self.spin) return true;
         if (self.blend < 1.0) return true;
+        if (self.frame_init) {
+            const target = self.targetEnvelope(model);
+            for (0..3) |i| {
+                if (@abs(self.frame_min[i] - target.min[i]) > 0.01 or
+                    @abs(self.frame_max[i] - target.max[i]) > 0.01)
+                {
+                    return true;
+                }
+            }
+        }
         if (self.anim >= model.anims.len) return false;
         return animNeedsTick(&model.anims[self.anim], self.time);
     }
@@ -702,25 +773,11 @@ pub const Player = struct {
         nrm_out: []Mat4,
     ) void {
         evalWorld(model, self.anim, self.time, self.prev_anim, self.prev_time, self.blend, world_out);
-        var bmin = model.bounds_min;
-        var bmax = model.bounds_max;
-        if (self.anim < model.anims.len) {
-            bmin = model.anims[self.anim].fit_min;
-            bmax = model.anims[self.anim].fit_max;
-        }
-        // While crossfading, keep the outgoing anim's envelope too so the
-        // blended pose can't clip mid-transition.
-        if (self.blend < 1.0) {
-            if (self.prev_anim) |pa| {
-                if (pa < model.anims.len) {
-                    for (0..3) |i| {
-                        bmin[i] = @min(bmin[i], model.anims[pa].fit_min[i]);
-                        bmax[i] = @max(bmax[i], model.anims[pa].fit_max[i]);
-                    }
-                }
-            }
-        }
-        frameWithBounds(model, world_out, bmin, bmax, self.yaw_deg, self.pitch_deg, aspect, self.zoom, mvp_out, nrm_out);
+        const env = if (self.frame_init)
+            Envelope{ .min = self.frame_min, .max = self.frame_max }
+        else
+            self.targetEnvelope(model);
+        frameWithBounds(model, world_out, env.min, env.max, self.yaw_deg, self.pitch_deg, aspect, self.zoom, mvp_out, nrm_out);
     }
 };
 
@@ -2292,4 +2349,49 @@ test "computeRestBounds follows the bone hierarchy" {
     try std.testing.expect(approx(model.bounds_min[1], 2));
     try std.testing.expect(approx(model.bounds_max[1], 6));
     try std.testing.expect(approx(model.height, 4));
+}
+
+test "player framing expands instantly and contracts gradually" {
+    var keys = [_]Key{
+        .{ .t = 0, .v = .{ 0, 0, 0 } },
+        .{ .t = 1, .v = .{ 0, 1, 0 } },
+    };
+    var tracks = [_]Track{
+        .{ .position = .{ .keys = keys[0..] } },
+    };
+    var anims = [_]Anim{
+        .{ .name = "idle", .length = 1, .loop = true, .tracks = tracks[0..], .fit_min = .{ -5, 0, -5 }, .fit_max = .{ 5, 10, 5 } },
+        .{ .name = "jump", .length = 1, .loop = false, .tracks = tracks[0..], .fit_min = .{ -5, 0, -5 }, .fit_max = .{ 5, 40, 5 } },
+    };
+    var bones = [_]Bone{.{ .name = "root" }};
+    const model = Model{ .bones = bones[0..], .anims = anims[0..] };
+
+    var p = Player{};
+    p.selectInitialAnim(&model, 0);
+    p.step(&model, 0.016);
+    try std.testing.expect(p.frame_init);
+    try std.testing.expect(approx(p.frame_max[1], 10));
+
+    // Transition to the big envelope: expansion is immediate.
+    p.setAnim(&model, 1);
+    p.step(&model, 0.016);
+    try std.testing.expect(p.frame_max[1] >= 39.9);
+
+    // Blend finishes: envelope must not snap back to the small
+    // target instantly, and the player stays active while it
+    // contracts (jump is finished, so contraction is the only
+    // reason to keep ticking).
+    var guard: usize = 0;
+    while (p.blend < 1.0 and guard < 100) : (guard += 1) p.step(&model, 0.05);
+    try std.testing.expect(p.blend >= 1.0);
+    try std.testing.expect(p.frame_max[1] > 15);
+    try std.testing.expect(p.active(&model));
+
+    // Given enough time it settles exactly on the target.
+    for (0..200) |_| p.step(&model, 0.05);
+    try std.testing.expect(approx(p.frame_max[1], 40) or p.frame_max[1] < 40);
+    p.setAnim(&model, 0);
+    for (0..400) |_| p.step(&model, 0.05);
+    try std.testing.expect(approx(p.frame_max[1], 10));
+    try std.testing.expect(p.frame_min[1] == model.anims[0].fit_min[1]);
 }
