@@ -109,7 +109,7 @@ pub const SubsurfaceDmabuf = struct {
     atlas_synced_size: u16 = 0,
     color_synced_size: u16 = 0,
     frame_seq: u64 = 0,
-    pet_synced_version: u32 = 0,
+    pet_synced_version: u64 = 0,
     pet_synced: bool = false,
 
     slots: [ipc.MAX_SLOTS]BufSlot = @splat(.{}),
@@ -760,7 +760,7 @@ pub const SubsurfaceDmabuf = struct {
 
         // 3D pet: pack geometry/textures on version change, matrices every
         // frame. Single-pet GPU transports use the topmost pet layer.
-        var pet_version: u32 = 0;
+        var pet_generation: u64 = 0;
         var pet_tex_count: u32 = 0;
         var pet_vert_count: u32 = 0;
         var pet_idx_count: u32 = 0;
@@ -790,13 +790,41 @@ pub const SubsurfaceDmabuf = struct {
                 const model = &(l.pet_model.?);
                 const view = l.pet_view.?;
                 const bone_n = @min(model.bones.len, ipc.PET_MAX_BONES);
-                if (bone_n > 0 and view.w > 0 and view.h > 0 and l.pet_mvp.len >= bone_n and l.pet_nrm.len >= bone_n) {
-                    pet_version = l.pet_version ^ (l.id *% 7919);
+                // GPU capability gate: > PET_MAX_MATS materials cannot
+                // go through the worker texture slots; leave the pet
+                // generation 0 (worker draws nothing) and let the CPU
+                // rasterizer draw the complete model.
+                if (bone_n > 0 and view.w > 0 and view.h > 0 and l.pet_mvp.len >= bone_n and l.pet_nrm.len >= bone_n and model.materials.len <= ipc.PET_MAX_MATS) {
+                    pet_generation = l.pet_generation;
                     pet_vert_count = @intCast(model.verts.len);
                     pet_idx_count = @intCast(model.indices.len);
                     pet_part_count = @intCast(model.parts.len);
                     pet_bone_count = @intCast(bone_n);
                     pet_accent = l.pet_player.accent_rgb;
+                    // Descriptor is filled from the model EVERY frame
+                    // (cheap scalar copies); only geometry/texture
+                    // BYTES are version-gated below. The worker must
+                    // never depend on cached descriptor state.
+                    pet_tex_count = @intCast(@min(model.materials.len, ipc.PET_MAX_MATS));
+                    var desc_off: usize = 0;
+                    for (model.materials[0..pet_tex_count], 0..) |*m, mi| {
+                        pet_tex_w[mi] = m.tex_w;
+                        pet_tex_h[mi] = m.tex_h;
+                        pet_unlit[mi] = @intFromBool(m.unlit);
+                        if (m.tex_w == 0 or m.rgba.len == 0) {
+                            pet_tex_w[mi] = 0;
+                            pet_tex_h[mi] = 0;
+                            continue;
+                        }
+                        const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
+                        if (bytes > ipc.PET_TEX_BYTES - desc_off) {
+                            pet_tex_w[mi] = 0;
+                            pet_tex_h[mi] = 0;
+                            continue;
+                        }
+                        pet_tex_off[mi] = @intCast(desc_off);
+                        desc_off += bytes;
+                    }
 
                     const layer_x = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
                     const layer_y = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
@@ -824,7 +852,7 @@ pub const SubsurfaceDmabuf = struct {
                         pet_clip_h = vy1 - vy0;
                         pet_opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0);
 
-                        if (!self.pet_synced or self.pet_synced_version != pet_version) {
+                        if (!self.pet_synced or self.pet_synced_version != pet_generation) {
                             const geom = shm_slice[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
                             const idx_off = ipc.petGeomIndicesOffset(model.verts.len);
                             const parts_off = ipc.petGeomPartsOffset(model.verts.len, model.indices.len);
@@ -851,7 +879,7 @@ pub const SubsurfaceDmabuf = struct {
                                     pet_tex_off[mi] = @intCast(tex_off);
                                     tex_off += bytes;
                                 }
-                                self.pet_synced_version = pet_version;
+                                self.pet_synced_version = pet_generation;
                                 self.pet_synced = true;
                             }
                         }
@@ -879,7 +907,7 @@ pub const SubsurfaceDmabuf = struct {
             .instance_count = @intCast(inst_n),
             .gen = self.gen,
             .frame_seq = self.frame_seq,
-            .pet_version = pet_version,
+            .pet_generation = pet_generation,
             .pet_tex_count = pet_tex_count,
             .pet_vert_count = pet_vert_count,
             .pet_idx_count = pet_idx_count,

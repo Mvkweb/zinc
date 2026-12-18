@@ -1401,7 +1401,11 @@ pub const Renderer = struct {
         const view = l.pet_view.?;
         if (view.w <= 0 or view.h <= 0) return;
 
-        const version: u64 = (@as(u64, l.id) << 32) | @as(u64, l.pet_version);
+        // GPU capability gate: the EGL pet pass supports <= 4 materials
+        // (fixed texture slots). Above that, skip GPU drawing entirely
+        // and let the CPU rasterizer draw the complete model.
+        if (model.materials.len > 4) return;
+        const version: u64 = l.pet_generation;
         if (self.petVersion() != version) {
             const nmat = @min(model.materials.len, 4);
             var texes: [4]PetTexUpload = undefined;
@@ -1624,7 +1628,38 @@ pub const PetGpu = struct {
         version: u64,
     ) !void {
         const gl = self.gl;
-        // Vertex + index buffers (re-uploaded wholesale; pets are tiny).
+        // Transactional upload: prepare everything fallible BEFORE
+        // touching existing GL state, commit the generation last.
+        // On error the previously uploaded geometry/textures remain
+        // bound and drawable; the caller must not draw with the new
+        // version until this returns successfully.
+        var parts_copy = try gpa.dupe(pet_mod.Part, parts);
+        errdefer gpa.free(parts_copy);
+
+        var new_textures: [4]GLuint = @splat(0);
+        var new_unlit: [4]bool = @splat(false);
+        const n = @min(texes.len, 4);
+        for (texes[0..n], 0..) |tex, ti| {
+            new_unlit[ti] = if (ti < unlit.len) unlit[ti] else false;
+            if (tex.w == 0 or tex.h == 0 or tex.rgba.len < @as(usize, tex.w) * tex.h * 4) continue;
+            var t: GLuint = 0;
+            gl.genTextures(1, @ptrCast(&t));
+            if (t == 0) continue;
+            gl.bindTexture(GL_TEXTURE_2D, t);
+            gl.pixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl.texImage2D(GL_TEXTURE_2D, 0, GLintCast(GL_RGBA8), @intCast(tex.w), @intCast(tex.h), 0, GL_RGBA, GL_UNSIGNED_BYTE, tex.rgba.ptr);
+            gl.bindTexture(GL_TEXTURE_2D, 0);
+            new_textures[ti] = t;
+        }
+        errdefer for (new_textures) |t| {
+            if (t != 0) gl.deleteTextures(1, @ptrCast(&t));
+        };
+
+        // Vertex + index buffers (wholesale re-upload; pets are tiny).
         gl.bindVertexArray(self.vao);
         gl.bindBuffer(GL_ARRAY_BUFFER, self.vbo);
         const vbytes: GLsizeiptr = @intCast(verts.len * @sizeOf(pet_mod.Vert));
@@ -1640,35 +1675,19 @@ pub const PetGpu = struct {
         gl.bufferData(GL_ELEMENT_ARRAY_BUFFER, ibytes, if (indices.len > 0) @ptrCast(indices.ptr) else null, GL_STATIC_DRAW);
         gl.bindVertexArray(0);
 
-        self.parts.clearRetainingCapacity();
-        try self.parts.appendSlice(gpa, parts);
-
+        // Commit: retire old textures, install prepared state.
         for (&self.textures) |*t| {
             if (t.* != 0) {
                 gl.deleteTextures(1, @ptrCast(t));
                 t.* = 0;
             }
         }
-        self.tex_count = 0;
-        self.tex_unlit = @splat(false);
-        const n = @min(texes.len, 4);
+        self.textures = new_textures;
+        self.tex_unlit = new_unlit;
         self.tex_count = @intCast(n);
-        for (texes[0..n], 0..) |tex, ti| {
-            self.tex_unlit[ti] = if (ti < unlit.len) unlit[ti] else false;
-            if (tex.w == 0 or tex.h == 0 or tex.rgba.len < @as(usize, tex.w) * tex.h * 4) continue;
-            var t: GLuint = 0;
-            gl.genTextures(1, @ptrCast(&t));
-            if (t == 0) continue;
-            gl.bindTexture(GL_TEXTURE_2D, t);
-            gl.pixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            gl.texImage2D(GL_TEXTURE_2D, 0, GLintCast(GL_RGBA8), @intCast(tex.w), @intCast(tex.h), 0, GL_RGBA, GL_UNSIGNED_BYTE, tex.rgba.ptr);
-            gl.bindTexture(GL_TEXTURE_2D, 0);
-            self.textures[ti] = t;
-        }
+        self.parts.deinit(gpa);
+        self.parts = std.ArrayList(pet_mod.Part).fromOwnedSlice(parts_copy);
+        parts_copy = &.{};
         self.geo_version = version;
     }
 

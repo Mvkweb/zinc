@@ -269,7 +269,7 @@ pub const Layer = struct {
     pet_mvp: []pet_mod.Mat4 = &.{},
     pet_nrm: []pet_mod.Mat4 = &.{},
     pet_depth: []f32 = &.{}, // CPU rasterizer scratch (wayland.zig)
-    pet_version: u32 = 0,
+    pet_generation: u64 = 0,
     pet_gpu_dirty: bool = true,
 
     /// Previous frame's drawn screen bounding box (including shadow margin)
@@ -346,6 +346,10 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
         query_pending: bool = false,
         dirty: bool = false,
         cleared_seq: u64 = 0,
+        /// Registry-wide pet model generation: assigned on every
+        /// successful pet install, never reused. 0 = no model.
+        /// Single identity shared by EGL and DMA-BUF GPU paths.
+        next_pet_generation: u64 = 1,
         last_step_ms: i64 = 0,
 
         const Self = @This();
@@ -505,7 +509,8 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
             } else {
                 l.pet_player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
             }
-            l.pet_version +%= 1;
+            l.pet_generation = self.next_pet_generation;
+            self.next_pet_generation += 1;
             l.pet_gpu_dirty = true;
             l.bitmap_dirty = true;
             self.dirty = true;

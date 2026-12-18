@@ -17,13 +17,22 @@ pub const COLOR_ATLAS_BYTES: usize = 256 * 256 * 4;
 /// PET_TEX: per-material RGBA, rows bottom-first (GL order), offsets in
 /// ParentMsg.pet_tex_off. PET_GEOM: verts, then indices, then parts
 /// (offsets via helpers below). PET_MATS: bone MVP[] then normal[].
+/// SHM ownership invariant (single outstanding render): the parent
+/// owns SHM while preparing a render request and must not overwrite
+/// any SHM region (atlas, pet, instances) after submitting until the
+/// worker replies `frame_ready` for that frame_seq. The worker owns
+/// the submitted snapshot until then and calls glFinish before the
+/// ack. Worker consumption, GPU completion, and compositor release
+/// of the exported DMA-BUF slot are distinct lifetime events; the
+/// MAX_SLOTS pool governs color buffers, while the single shared
+/// regions are safe only under this one-in-flight rule.
 pub const PET_TEX_OFFSET: usize = COLOR_ATLAS_OFFSET + COLOR_ATLAS_BYTES;
 pub const PET_TEX_BYTES: usize = 1024 * 1024;
 pub const PET_GEOM_OFFSET: usize = PET_TEX_OFFSET + PET_TEX_BYTES;
 pub const PET_GEOM_BYTES: usize = 1024 * 1024;
 pub const PET_MATS_OFFSET: usize = PET_GEOM_OFFSET + PET_GEOM_BYTES;
 pub const PET_MATS_BYTES: usize = 64 * 1024;
-pub const PET_MAX_BONES: usize = 64;
+pub const PET_MAX_BONES: usize = 256; // engine MAX_BONES; PET_MATS holds 256*2*64B = 32KiB
 pub const PET_MAX_MATS: usize = 4;
 pub const INSTANCES_OFFSET: usize = PET_MATS_OFFSET + PET_MATS_BYTES;
 pub const MAX_INSTANCES: usize = (SHM_SIZE - INSTANCES_OFFSET) / @sizeOf(gl_mod.Instance);
@@ -67,9 +76,11 @@ pub const ParentMsg = extern struct {
     mod_count: u32 = 0,
     frame_seq: u64 = 0,
     dev_id: u64 = 0,
-    // 3D pet (single-pet GPU path). pet_version changes => re-upload
-    // geometry/textures from SHM pet regions; matrices upload every frame.
-    pet_version: u32 = 0,
+    // 3D pet (single-pet GPU path). pet_generation changes => re-upload
+    // geometry/textures from SHM pet regions; matrices upload every
+    // frame. Descriptor fields (counts, tex dims/offsets, unlit) are
+    // filled from the model every frame; only the bytes are versioned.
+    pet_generation: u64 = 0,
     pet_tex_count: u32 = 0,
     pet_vert_count: u32 = 0,
     pet_idx_count: u32 = 0,
