@@ -669,3 +669,64 @@ test "parse session-inherit-cwd" {
     parse("session-inherit-cwd = false\n", &cfg, std.testing.allocator);
     try std.testing.expectEqual(@as(?bool, false), cfg.session_inherit_cwd);
 }
+
+/// Case-insensitive key comparison where `-` and `_` are interchangeable.
+/// Used by config validation; the parser itself keeps its explicit alias list.
+pub fn keyIs(key: []const u8, name: []const u8) bool {
+    if (key.len != name.len) return false;
+    for (key, name) |a, b| {
+        const al = std.ascii.toLower(a);
+        const bl = std.ascii.toLower(b);
+        if (al == bl) continue;
+        if ((al == '-' and bl == '_') or (al == '_' and bl == '-')) continue;
+        return false;
+    }
+    return true;
+}
+
+/// Keys the parser understands, plus the version stamp the loader reads.
+pub fn isKnownKey(raw_key: []const u8) bool {
+    const key = std.mem.trim(u8, raw_key, " \t\r");
+    const names = [_][]const u8{
+        "font-size",            "font-subpixel",      "font-nerd-symbols",
+        "alpha-blending",       "font-family",        "font",
+        "padding-x",            "pad-x",              "padding-y",
+        "pad-y",                "alt-padding-x",      "alt-pad-x",
+        "alt-padding-y",        "alt-pad-y",          "background",
+        "bg",                   "foreground",         "fg",
+        "selection-background", "selection-bg",       "selection-foreground",
+        "selection-fg",         "cursor-color",       "link-color",
+        "palette",              "background-opacity", "opacity",
+        "cursor-style",         "cursor-blink",       "cursor-thickness",
+        "cursor-thick",         "cursor-thick-px",    "selection-single-cell",
+        "cursor-glide",         "cursor-glide-ms",    "cursor-overshoot",
+        "cursor-trail-ms",      "smooth-scroll",      "smooth-scroll-ms",
+        "scroll-step",          "find-match-numbers", "find-number-scale",
+        "decorations",          "decoration",         "window-decorations",
+        "editor-command",       "editor",             "editor-command-terminal",
+        "dir-cd-mod",           "dir-open-mod",       "dir-cd-ls",
+        "shell",                "command",            "login-shell",
+        "session-inherit-cwd",  "tab-bar",            "tab-inherit-cwd",
+        "tab-close-confirm",    "tab-alt-digits",     "window-width",
+        "window-height",        "window-size",        "initial-window-size",
+        "config-version",
+    };
+    for (names) |name| {
+        if (keyIs(key, name)) return true;
+    }
+    return paletteKeyIndex(key) != null;
+}
+
+test "known key coverage" {
+    try std.testing.expect(isKnownKey("font-size"));
+    try std.testing.expect(isKnownKey("font_size"));
+    try std.testing.expect(isKnownKey("Background"));
+    try std.testing.expect(isKnownKey("regular7"));
+    try std.testing.expect(isKnownKey("bright0"));
+    try std.testing.expect(isKnownKey("color255"));
+    try std.testing.expect(isKnownKey("palette"));
+    try std.testing.expect(isKnownKey("config-version"));
+    try std.testing.expect(!isKnownKey("color256"));
+    try std.testing.expect(!isKnownKey("term"));
+    try std.testing.expect(!isKnownKey("nonsense"));
+}

@@ -5,6 +5,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const config_mod = @import("config.zig");
+const config_loader = @import("config/loader.zig");
+const cli_mod = @import("cli.zig");
 const context_mod = @import("context.zig");
 const wayland_mod = @import("backend/wayland.zig");
 const pty_mod = @import("pty.zig");
@@ -14,54 +16,112 @@ const linux = std.os.linux;
 
 extern fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 
+fn freeOptions(gpa: std.mem.Allocator, opts: *const cli_mod.Options) void {
+    for (opts.overrides) |o| gpa.free(o);
+    gpa.free(opts.overrides);
+    for (opts.warnings) |w| gpa.free(w);
+    gpa.free(opts.warnings);
+    for (opts.command) |arg| gpa.free(arg);
+    gpa.free(opts.command);
+}
+
+fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.print(fmt, args) catch return;
+    w.interface.flush() catch {};
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--version")) {
-        var vb: [128]u8 = undefined;
-        var w = std.Io.File.stdout().writer(io, &vb);
-        try w.interface.print("zinc {s} (zig {s})\n", .{ build_options.version, builtin.zig_version_string });
-        try w.interface.flush();
-        return;
-    }
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--smoke")) {
-        try smokeMain(gpa, io);
-        return;
-    }
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--wayland-probe")) {
-        // NOTE: connects to YOUR compositor and opens nothing.
-        // Run this yourself when you want to verify the handshake.
-        try wayland_mod.probe(gpa, io);
-        return;
-    }
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--bench")) {
-        // Headless engine bench: feed a file through parse + answerQueries
-        // in 4KB chunks (like the PTY loop) and time it. No window, no
-        // compositor, no PTY — measures parse+scroll only. Wrap with
-        // hyperfine for stats: hyperfine 'zinc --bench /tmp/bench-dense.txt'.
-        if (args.len < 3) {
-            var eb: [256]u8 = undefined;
-            var w = std.Io.File.stderr().writer(io, &eb);
-            try w.interface.print("usage: zinc --bench <file>\n", .{});
-            try w.interface.flush();
-            std.process.exit(2);
+    var fail = cli_mod.ParseFailure{};
+    var opts = cli_mod.parse(gpa, args, &fail) catch |err| {
+        if (fail.message.len > 0) {
+            printStderr(io, "zinc: {s}\n", .{fail.message});
+        } else {
+            printStderr(io, "zinc: {t}\n", .{err});
         }
-        try benchMain(gpa, io, args[2]);
-        return;
+        printStderr(io, "Try 'zinc --help' for more information.\n", .{});
+        std.process.exit(2);
+    };
+    defer freeOptions(gpa, &opts);
+
+    for (opts.warnings) |warning| printStderr(io, "zinc: warning: {s}\n", .{warning});
+
+    switch (opts.mode) {
+        .help => {
+            var buf: [4096]u8 = undefined;
+            var w = std.Io.File.stdout().writer(io, &buf);
+            w.interface.writeAll(cli_mod.usage) catch {};
+            w.interface.flush() catch {};
+            return;
+        },
+        .version => {
+            var vb: [128]u8 = undefined;
+            var w = std.Io.File.stdout().writer(io, &vb);
+            try w.interface.print("zinc {s} (zig {s})\n", .{ build_options.version, builtin.zig_version_string });
+            try w.interface.flush();
+            return;
+        },
+        .check_config => {
+            var rep = config_loader.check(gpa, opts.config_path, opts.overrides);
+            defer rep.deinit(gpa);
+            var eb: [2048]u8 = undefined;
+            var w = std.Io.File.stderr().writer(io, &eb);
+            for (rep.messages.items) |msg| w.interface.print("zinc: {s}\n", .{msg}) catch {};
+            try w.interface.flush();
+            if (!rep.ok()) std.process.exit(1);
+            return;
+        },
+        .smoke => {
+            try smokeMain(gpa, io);
+            return;
+        },
+        .wayland_probe => {
+            // NOTE: connects to YOUR compositor and opens nothing.
+            // Run this yourself when you want to verify the handshake.
+            try wayland_mod.probe(gpa, io);
+            return;
+        },
+        .bench => {
+            // Headless engine bench: feed a file through parse + answerQueries
+            // in 4KB chunks (like the PTY loop) and time it. No window, no
+            // compositor, no PTY — measures parse+scroll only. Wrap with
+            // hyperfine for stats: hyperfine 'zinc --bench /tmp/bench-dense.txt'.
+            const bench_path = opts.bench_path orelse {
+                printStderr(io, "usage: zinc --bench <file>\n", .{});
+                std.process.exit(2);
+            };
+            try benchMain(gpa, io, bench_path);
+            return;
+        },
+        .run => {},
+    }
+
+    if (opts.config_path) |path| {
+        if (!config_loader.fileExists(path)) {
+            printStderr(io, "zinc: cannot read config '{s}'\n", .{path});
+            std.process.exit(1);
+        }
+    }
+    if (opts.overrides.len > 0) {
+        var rep = config_loader.checkOverrides(gpa, opts.overrides);
+        defer rep.deinit(gpa);
+        if (!rep.ok()) {
+            var eb: [2048]u8 = undefined;
+            var w = std.Io.File.stderr().writer(io, &eb);
+            for (rep.messages.items) |msg| w.interface.print("zinc: {s}\n", .{msg}) catch {};
+            w.interface.flush() catch {};
+            std.process.exit(1);
+        }
     }
 
     // Default: run the terminal. Opens a Wayland window; the USER runs this.
-    const start_cwd: ?[]const u8 = if (args.len > 2 and std.mem.eql(u8, args[1], "--cwd"))
-        args[2]
-    else
-        null;
-    var app = wayland_mod.App(config_mod.active).open(gpa, io, start_cwd) catch |err| {
-        var eb: [256]u8 = undefined;
-        var w = std.Io.File.stderr().writer(io, &eb);
-        try w.interface.print("zinc: failed to start: {t}\n", .{err});
-        try w.interface.flush();
+    var app = wayland_mod.App(config_mod.active).open(gpa, io, &opts) catch |err| {
+        printStderr(io, "zinc: failed to start: {t}\n", .{err});
         std.process.exit(1);
     };
     defer app.destroy();
@@ -436,6 +496,7 @@ fn dumpTranscript(io: std.Io, data: []const u8) void {
 test {
     // Pull every module's unit tests into `zig build test`.
     _ = @import("config.zig");
+    _ = @import("cli.zig");
     _ = @import("config/parser.zig");
     _ = @import("config/loader.zig");
     _ = @import("config/writer.zig");

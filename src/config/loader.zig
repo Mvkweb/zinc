@@ -205,18 +205,57 @@ pub fn resolveDir(out: *[512:0]u8) ?[:0]const u8 {
     return null;
 }
 
-pub fn loadOrCreate(gpa: std.mem.Allocator) RuntimeConfig {
-    var dir_buf: [512:0]u8 = undefined;
-    const dir_path = resolveDir(&dir_buf) orelse return RuntimeConfig{};
-    return loadOrCreateAt(gpa, dir_path);
+pub const Target = struct {
+    /// Directory holding the config file (inotify watch target).
+    dir: [:0]const u8,
+    /// Full config file path.
+    file: [:0]const u8,
+    /// Basename used to filter inotify events.
+    name: []const u8,
+    /// True for the implicit XDG config: create the directory, template and
+    /// config.new. False for an explicit `-c` file: never create anything.
+    create: bool,
+};
+
+/// Resolve the config target. With `explicit` set (from `-c`), use that file
+/// as-is; otherwise use `$XDG_CONFIG_HOME/zinc/config` or the HOME fallback.
+pub fn resolveTarget(
+    dir_buf: *[512:0]u8,
+    file_buf: *[512:0]u8,
+    explicit: ?[]const u8,
+) ?Target {
+    if (explicit) |raw| {
+        const path = std.mem.trim(u8, raw, " \t\r\n");
+        if (path.len == 0 or path.len >= file_buf.len) return null;
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const name_off = if (slash) |s| s + 1 else 0;
+        if (name_off >= path.len) return null;
+        const dir_text: []const u8 = if (slash) |s| (if (s == 0) "/" else path[0..s]) else ".";
+        const dir = std.mem.printSentinel(dir_buf, "{s}", .{dir_text}, 0) catch return null;
+        const file = std.mem.printSentinel(file_buf, "{s}", .{path}, 0) catch return null;
+        return .{
+            .dir = dir,
+            .file = file,
+            .name = file[name_off..],
+            .create = false,
+        };
+    }
+    const dir = resolveDir(dir_buf) orelse return null;
+    const file = std.mem.printSentinel(file_buf, "{s}/config", .{dir}, 0) catch return null;
+    return .{ .dir = dir, .file = file, .name = "config", .create = true };
 }
 
-/// Load from an explicit zinc dir (used by loadOrCreate after resolving it,
-/// and by tests with a scratch dir — no env manipulation needed).
-pub fn loadOrCreateAt(gpa: std.mem.Allocator, dir_path: [:0]const u8) RuntimeConfig {
-    var cfg = RuntimeConfig{};
+pub fn fileExists(path: []const u8) bool {
+    var buf: [1024:0]u8 = undefined;
+    if (path.len == 0 or path.len >= buf.len) return false;
+    const p = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return false;
+    const rc = linux.open(p.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    _ = linux.close(@intCast(rc));
+    return true;
+}
 
-    // Best-effort directory setup (EEXIST ignored, like before).
+fn ensureDir(dir_path: [:0]const u8) void {
     if (std.mem.lastIndexOfScalar(u8, dir_path, '/')) |slash| {
         var parent_buf: [512:0]u8 = undefined;
         if (std.mem.printSentinel(&parent_buf, "{s}", .{dir_path[0..slash]}, 0) catch null) |parent| {
@@ -224,74 +263,279 @@ pub fn loadOrCreateAt(gpa: std.mem.Allocator, dir_path: [:0]const u8) RuntimeCon
         }
     }
     _ = linux.mkdir(dir_path.ptr, 0o755);
+}
 
+fn readAll(gpa: std.mem.Allocator, file_path: [:0]const u8) ?[]u8 {
+    const rc = linux.open(file_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var chunk: [4096]u8 = undefined;
+    while (out.items.len < 256 * 1024) {
+        const r = linux.read(fd, &chunk, chunk.len);
+        const err = linux.errno(r);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) {
+            out.deinit(gpa);
+            return null;
+        }
+        if (r == 0) break;
+        out.appendSlice(gpa, chunk[0..r]) catch {
+            out.deinit(gpa);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(gpa) catch {
+        out.deinit(gpa);
+        return null;
+    };
+}
+
+fn writeConfigNew(dir_path: [:0]const u8) void {
+    var new_buf: [512:0]u8 = undefined;
+    const new_path = std.mem.printSentinel(&new_buf, "{s}/config.new", .{dir_path}, 0) catch return;
+    var stale = true;
+    const nrc = linux.open(new_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(nrc) == .SUCCESS) {
+        const nfd: i32 = @intCast(nrc);
+        var nbuf: [2048]u8 = undefined;
+        var ntotal: usize = 0;
+        while (ntotal < nbuf.len) {
+            const r = linux.read(nfd, nbuf[ntotal..].ptr, nbuf.len - ntotal);
+            if (linux.errno(r) != .SUCCESS or r == 0) break;
+            ntotal += r;
+        }
+        _ = linux.close(nfd);
+        stale = needsMigration(nbuf[0..ntotal]);
+    }
+    if (!stale) return;
+    _ = linux.unlink(new_path.ptr);
+    const wrc = linux.open(new_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    if (linux.errno(wrc) != .SUCCESS) return;
+    const wfd: i32 = @intCast(wrc);
+    defer _ = linux.close(wfd);
+    _ = linux.write(wfd, DEFAULT_CONFIG_TEMPLATE.ptr, DEFAULT_CONFIG_TEMPLATE.len);
+}
+
+fn writeDefaultTemplate(file_path: [:0]const u8) void {
+    const wrc = linux.open(file_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    if (linux.errno(wrc) != .SUCCESS) return;
+    const wfd: i32 = @intCast(wrc);
+    defer _ = linux.close(wfd);
+    _ = linux.write(wfd, DEFAULT_CONFIG_TEMPLATE.ptr, DEFAULT_CONFIG_TEMPLATE.len);
+}
+
+fn loadTargetInto(gpa: std.mem.Allocator, cfg: *RuntimeConfig, target: Target) void {
+    if (target.create) ensureDir(target.dir);
+    if (readAll(gpa, target.file)) |content| {
+        defer gpa.free(content);
+        if (content.len > 0) parser.parse(content, cfg, gpa);
+        if (target.create and needsMigration(content)) writeConfigNew(target.dir);
+    } else if (target.create) {
+        // Missing implicit config: write the template once.
+        writeDefaultTemplate(target.file);
+    }
+}
+
+fn applyOverrides(gpa: std.mem.Allocator, cfg: *RuntimeConfig, overrides: []const []const u8) void {
+    for (overrides) |entry| {
+        const line = std.fmt.allocPrint(gpa, "{s}\n", .{entry}) catch continue;
+        defer gpa.free(line);
+        parser.parse(line, cfg, gpa);
+    }
+}
+
+/// Load the config file plus ordered `-o key=value` overrides. Missing explicit
+/// files load as defaults; use `fileExists` first when that should be an error.
+pub fn load(
+    gpa: std.mem.Allocator,
+    explicit: ?[]const u8,
+    overrides: []const []const u8,
+) RuntimeConfig {
+    var dir_buf: [512:0]u8 = undefined;
+    var file_buf: [512:0]u8 = undefined;
+    const target = resolveTarget(&dir_buf, &file_buf, explicit) orelse return RuntimeConfig{};
+    var cfg = RuntimeConfig{};
+    loadTargetInto(gpa, &cfg, target);
+    applyOverrides(gpa, &cfg, overrides);
+    return cfg;
+}
+
+pub fn loadOrCreate(gpa: std.mem.Allocator) RuntimeConfig {
+    return load(gpa, null, &.{});
+}
+
+/// Load from an explicit zinc dir (used by tests with a scratch dir — no env
+/// manipulation needed).
+pub fn loadOrCreateAt(gpa: std.mem.Allocator, dir_path: [:0]const u8) RuntimeConfig {
+    var cfg = RuntimeConfig{};
     var file_buf: [512:0]u8 = undefined;
     const file_path = std.mem.printSentinel(&file_buf, "{s}/config", .{dir_path}, 0) catch return cfg;
-
-    // Try to open existing config file for reading
-    const rc = linux.open(file_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
-    const err = linux.errno(rc);
-    if (err == .SUCCESS) {
-        const fd: i32 = @intCast(rc);
-        defer _ = linux.close(fd);
-
-        var buf: [16384]u8 = undefined;
-        var total_read: usize = 0;
-        while (total_read < buf.len) {
-            const r = linux.read(fd, buf[total_read..].ptr, buf.len - total_read);
-            const rerr = linux.errno(r);
-            if (rerr != .SUCCESS or r == 0) break;
-            total_read += r;
-        }
-        if (total_read > 0) {
-            parser.parse(buf[0..total_read], &cfg, gpa);
-        }
-        // Outdated config: drop a fresh-template reference beside it.
-        // Fully automatic on update; the user's file is never modified,
-        // and config.new is only rewritten while it is itself outdated.
-        if (needsMigration(buf[0..total_read])) {
-            var new_buf: [512:0]u8 = undefined;
-            const new_path = std.mem.printSentinel(&new_buf, "{s}/config.new", .{dir_path}, 0) catch null;
-            if (new_path) |np| {
-                var stale = true;
-                const nrc = linux.open(np.ptr, .{ .ACCMODE = .RDONLY }, 0);
-                if (linux.errno(nrc) == .SUCCESS) {
-                    const nfd: i32 = @intCast(nrc);
-                    var nbuf: [2048]u8 = undefined;
-                    var ntotal: usize = 0;
-                    while (ntotal < nbuf.len) {
-                        const r = linux.read(nfd, nbuf[ntotal..].ptr, nbuf.len - ntotal);
-                        if (linux.errno(r) != .SUCCESS or r == 0) break;
-                        ntotal += r;
-                    }
-                    _ = linux.close(nfd);
-                    stale = needsMigration(nbuf[0..ntotal]);
-                }
-                if (stale) {
-                    _ = linux.unlink(np.ptr);
-                    const wrc = linux.open(np.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
-                    if (linux.errno(wrc) == .SUCCESS) {
-                        const wfd: i32 = @intCast(wrc);
-                        defer _ = linux.close(wfd);
-                        _ = linux.write(wfd, DEFAULT_CONFIG_TEMPLATE.ptr, DEFAULT_CONFIG_TEMPLATE.len);
-                    }
-                }
-            }
-        }
-        return cfg;
-    }
-
-    // File missing: write default template once
-    if (err == .NOENT) {
-        const wrc = linux.open(file_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
-        if (linux.errno(wrc) == .SUCCESS) {
-            const wfd: i32 = @intCast(wrc);
-            defer _ = linux.close(wfd);
-            _ = linux.write(wfd, DEFAULT_CONFIG_TEMPLATE.ptr, DEFAULT_CONFIG_TEMPLATE.len);
-        }
-    }
-
+    loadTargetInto(gpa, &cfg, .{
+        .dir = dir_path,
+        .file = file_path,
+        .name = "config",
+        .create = true,
+    });
     return cfg;
+}
+
+pub const CheckReport = struct {
+    messages: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *CheckReport, gpa: std.mem.Allocator) void {
+        for (self.messages.items) |m| gpa.free(m);
+        self.messages.deinit(gpa);
+    }
+
+    pub fn ok(self: *const CheckReport) bool {
+        return self.messages.items.len == 0;
+    }
+
+    fn add(self: *CheckReport, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+        const msg = std.fmt.allocPrint(gpa, fmt, args) catch return;
+        self.messages.append(gpa, msg) catch gpa.free(msg);
+    }
+};
+
+fn runtimeChanged(cfg: *const RuntimeConfig) bool {
+    const empty = RuntimeConfig{};
+    const info = @typeInfo(RuntimeConfig).@"struct";
+    inline for (info.field_names, info.field_types) |name, FieldType| {
+        const a = @field(cfg, name);
+        const b = @field(empty, name);
+        if (FieldType == ?[]const u8) {
+            if ((a == null) != (b == null)) return true;
+        } else if (!std.meta.eql(a, b)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// True when a key/value pair parsed cleanly but intentionally leaves the
+/// field at its default (empty strings and "auto" sizes).
+fn acceptedNoOp(key: []const u8, val: []const u8) bool {
+    const v = std.mem.trim(u8, val, " \t\r\n\"'");
+    if (v.len == 0) {
+        const text_keys = [_][]const u8{
+            "font-family", "font",           "shell",                   "command",
+            "editor",      "editor-command", "editor-command-terminal",
+        };
+        for (text_keys) |k| if (parser.keyIs(key, k)) return true;
+        return false;
+    }
+    if (std.ascii.eqlIgnoreCase(v, "auto")) {
+        const size_keys = [_][]const u8{
+            "window-width", "window-height", "window-size", "initial-window-size",
+        };
+        for (size_keys) |k| if (parser.keyIs(key, k)) return true;
+    }
+    if (parser.keyIs(key, "config-version")) {
+        _ = std.fmt.parseInt(u32, v, 10) catch return false;
+        return true;
+    }
+    return false;
+}
+
+fn lineApplied(gpa: std.mem.Allocator, key: []const u8, val: []const u8) bool {
+    const line = std.fmt.allocPrint(gpa, "{s} = {s}\n", .{ key, val }) catch return true;
+    defer gpa.free(line);
+    var scratch = RuntimeConfig{};
+    defer scratch.deinit(gpa);
+    parser.parse(line, &scratch, gpa);
+    return runtimeChanged(&scratch);
+}
+
+fn checkEntry(
+    rep: *CheckReport,
+    gpa: std.mem.Allocator,
+    where: []const u8,
+    key: []const u8,
+    val: []const u8,
+) void {
+    if (!parser.isKnownKey(key)) {
+        rep.add(gpa, "{s}: unknown key '{s}'", .{ where, key });
+        return;
+    }
+    if (!lineApplied(gpa, key, val) and !acceptedNoOp(key, val)) {
+        rep.add(gpa, "{s}: invalid value for '{s}'", .{ where, key });
+    }
+}
+
+/// Validate only `-o` overrides (used before starting the live window, where
+/// existing config-file problems keep their historical tolerant behavior).
+pub fn checkOverrides(gpa: std.mem.Allocator, overrides: []const []const u8) CheckReport {
+    var rep = CheckReport{};
+    checkOverrideList(&rep, gpa, overrides);
+    return rep;
+}
+
+fn checkOverrideList(rep: *CheckReport, gpa: std.mem.Allocator, overrides: []const []const u8) void {
+    for (overrides) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse {
+            rep.add(gpa, "-o '{s}': expected key=value", .{entry});
+            continue;
+        };
+        const key = std.mem.trim(u8, entry[0..eq], " \t");
+        const val = std.mem.trim(u8, entry[eq + 1 ..], " \t");
+        var where_buf: [600]u8 = undefined;
+        const where = std.fmt.bufPrint(&where_buf, "-o '{s}'", .{entry}) catch "-o";
+        if (key.len == 0) {
+            rep.add(gpa, "{s}: empty key", .{where});
+            continue;
+        }
+        checkEntry(rep, gpa, where, key, val);
+    }
+}
+pub fn check(
+    gpa: std.mem.Allocator,
+    explicit: ?[]const u8,
+    overrides: []const []const u8,
+) CheckReport {
+    var rep = CheckReport{};
+
+    var dir_buf: [512:0]u8 = undefined;
+    var file_buf: [512:0]u8 = undefined;
+    const target = resolveTarget(&dir_buf, &file_buf, explicit) orelse {
+        rep.add(gpa, "invalid config path", .{});
+        return rep;
+    };
+
+    if (readAll(gpa, target.file)) |content| {
+        defer gpa.free(content);
+        var line_no: usize = 0;
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |raw| {
+            line_no += 1;
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#' or (line.len >= 2 and line[0] == '/' and line[1] == '/')) continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
+                var where_buf: [600]u8 = undefined;
+                const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ target.file, line_no }) catch target.file;
+                rep.add(gpa, "{s}: expected key = value", .{where});
+                continue;
+            };
+            const key = std.mem.trim(u8, line[0..eq], " \t");
+            const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+            var where_buf: [600]u8 = undefined;
+            const where = std.fmt.bufPrint(&where_buf, "{s}:{d}", .{ target.file, line_no }) catch target.file;
+            if (key.len == 0) {
+                rep.add(gpa, "{s}: empty key", .{where});
+                continue;
+            }
+            checkEntry(&rep, gpa, where, key, val);
+        }
+    } else if (explicit != null) {
+        rep.add(gpa, "{s}: cannot read config", .{target.file});
+    }
+
+    checkOverrideList(&rep, gpa, overrides);
+
+    return rep;
 }
 
 test "default template parses valid config" {
@@ -367,8 +611,9 @@ test "needsMigration stamps" {
     try std.testing.expect(needsMigration("config-version = 8\n"));
     try std.testing.expect(needsMigration("config-version = 9\n"));
     try std.testing.expect(needsMigration("config-version = 10\n"));
-    try std.testing.expect(needsMigration("config-version = banana\n"));
     try std.testing.expect(!needsMigration("config-version = 11\n"));
+    try std.testing.expect(needsMigration("config-version = banana\n"));
+    try std.testing.expect(!needsMigration("config-version = 12\n"));
     try std.testing.expect(!needsMigration("# c\nconfig_version = 99\n"));
     try std.testing.expect(!needsMigration(DEFAULT_CONFIG_TEMPLATE));
 }
@@ -476,4 +721,62 @@ test "template documents every supported key" {
     for (keys) |k| {
         try std.testing.expect(std.mem.indexOf(u8, DEFAULT_CONFIG_TEMPLATE, k) != null);
     }
+}
+
+test "resolveTarget handles explicit and relative paths" {
+    var d: [512:0]u8 = undefined;
+    var f: [512:0]u8 = undefined;
+    const abs = resolveTarget(&d, &f, "/tmp/zinc-rt/config").?;
+    try std.testing.expectEqualStrings("/tmp/zinc-rt", abs.dir);
+    try std.testing.expectEqualStrings("/tmp/zinc-rt/config", abs.file);
+    try std.testing.expectEqualStrings("config", abs.name);
+    try std.testing.expect(!abs.create);
+
+    const rel = resolveTarget(&d, &f, "local.conf").?;
+    try std.testing.expectEqualStrings(".", rel.dir);
+    try std.testing.expectEqualStrings("local.conf", rel.name);
+    try std.testing.expect(!rel.create);
+}
+
+test "load applies ordered overrides after the file" {
+    const path: [:0]const u8 = "/tmp/zinc-override-test.conf";
+    const fd = linux.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fd));
+    const seed = "font-size = 10\nbackground = #000000\n";
+    _ = linux.write(@intCast(fd), seed.ptr, seed.len);
+    _ = linux.close(@intCast(fd));
+    defer _ = linux.unlink(path.ptr);
+
+    var cfg = load(std.testing.allocator, path, &.{ "font-size=12", "background=#111111", "font-size=14" });
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?f32, 14), cfg.font_size);
+    try std.testing.expectEqual(@as(?u32, 0x111111), cfg.bg);
+}
+
+test "check reports unknown keys and bad override values" {
+    var cfg_buf: [512:0]u8 = undefined;
+    const path: [:0]const u8 = "/tmp/zinc-check-test.conf";
+    _ = std.mem.printSentinel(&cfg_buf, "{s}", .{path}, 0) catch unreachable;
+    const fd = linux.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fd));
+    const seed = "font-size = 12\nnonsense = 1\n";
+    _ = linux.write(@intCast(fd), seed.ptr, seed.len);
+    _ = linux.close(@intCast(fd));
+    defer _ = linux.unlink(path.ptr);
+
+    var rep = check(std.testing.allocator, path, &.{"font-size=banana"});
+    defer rep.deinit(std.testing.allocator);
+    try std.testing.expect(!rep.ok());
+    var saw_key = false;
+    var saw_value = false;
+    for (rep.messages.items) |m| {
+        if (std.mem.indexOf(u8, m, "nonsense") != null) saw_key = true;
+        if (std.mem.indexOf(u8, m, "font-size") != null) saw_value = true;
+    }
+    try std.testing.expect(saw_key);
+    try std.testing.expect(saw_value);
+
+    var ok_rep = checkOverrides(std.testing.allocator, &.{ "font-size=13", "login-shell=true" });
+    defer ok_rep.deinit(std.testing.allocator);
+    try std.testing.expect(ok_rep.ok());
 }
