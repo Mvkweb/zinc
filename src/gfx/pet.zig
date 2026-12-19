@@ -995,6 +995,7 @@ pub fn renderSoftware(
     const rw_u: usize = @intCast(rw);
     const rh_u: usize = @intCast(rh);
     @memset(depth[0 .. rw_u * rh_u], std.math.inf(f32));
+    const opacity_clamped = std.math.clamp(opts.opacity, 0.0, 1.0);
 
     const rwf: f32 = @floatFromInt(rw);
     const rhf: f32 = @floatFromInt(rh);
@@ -1042,6 +1043,21 @@ pub fn renderSoftware(
             if (@abs(area2) < 1e-6) continue;
             const inv_area = 1.0 / area2;
 
+            // Flat-normal fast path: identical vertex normals (the
+            // common Blockbench cube case) normalize/flip once per
+            // triangle instead of interpolating per pixel.
+            const flat_n: ?Vec3 = blk: {
+                if (sn[0][0] != sn[1][0] or sn[0][0] != sn[2][0] or
+                    sn[0][1] != sn[1][1] or sn[0][1] != sn[2][1] or
+                    sn[0][2] != sn[1][2] or sn[0][2] != sn[2][2])
+                {
+                    break :blk null;
+                }
+                var n = normalize3(sn[0]);
+                if (n[2] < 0) n = .{ -n[0], -n[1], -n[2] };
+                break :blk n;
+            };
+
             // sx/sy are absolute; the scan loop below is rect-local.
             const min_x = @max(0, @as(i32, @intFromFloat(@floor(@min(sx[0], @min(sx[1], sx[2]))))) - rx);
             const max_x = @min(rw - 1, @as(i32, @intFromFloat(@ceil(@max(sx[0], @max(sx[1], sx[2]))))) - rx);
@@ -1070,22 +1086,34 @@ pub fn renderSoftware(
                     if (texel[3] < 128) continue; // alpha cutout 0.5
 
                     depth[di] = z;
-                    var nrm_v: Vec3 = .{
-                        w0 * sn[0][0] + w1 * sn[1][0] + w2 * sn[2][0],
-                        w0 * sn[0][1] + w1 * sn[1][1] + w2 * sn[2][1],
-                        w0 * sn[0][2] + w1 * sn[1][2] + w2 * sn[2][2],
+                    const nrm_v: Vec3 = if (flat_n) |fn_n| fn_n else blk: {
+                        var n: Vec3 = .{
+                            w0 * sn[0][0] + w1 * sn[1][0] + w2 * sn[2][0],
+                            w0 * sn[0][1] + w1 * sn[1][1] + w2 * sn[2][1],
+                            w0 * sn[0][2] + w1 * sn[1][2] + w2 * sn[2][2],
+                        };
+                        n = normalize3(n);
+                        if (n[2] < 0) n = .{ -n[0], -n[1], -n[2] };
+                        break :blk n;
                     };
-                    nrm_v = normalize3(nrm_v);
-                    if (nrm_v[2] < 0) nrm_v = .{ -nrm_v[0], -nrm_v[1], -nrm_v[2] };
 
                     const tr: f32 = @as(f32, @floatFromInt(texel[0])) / 255.0;
                     const tg: f32 = @as(f32, @floatFromInt(texel[1])) / 255.0;
                     const tb: f32 = @as(f32, @floatFromInt(texel[2])) / 255.0;
                     const col = shadeTexel(tr, tg, tb, nrm_v, mat.unlit, opts.accent_rgb);
-                    const sa: f32 = (@as(f32, @floatFromInt(texel[3])) / 255.0) * std.math.clamp(opts.opacity, 0.0, 1.0);
+                    const sa: f32 = (@as(f32, @floatFromInt(texel[3])) / 255.0) * opacity_clamped;
 
                     const dst_idx: usize = @as(usize, @intCast(ry + py)) * stride + @as(usize, @intCast(rx + px));
                     if (dst_idx >= dst.len) continue;
+                    // Opaque fast path: fully opaque fragments skip the
+                    // destination read + blend (identical math at sa==1).
+                    if (texel[3] == 255 and opacity_clamped == 1.0) {
+                        dst[dst_idx] = 0xFF000000 |
+                            (@as(u32, @intCast(@max(0, @min(255, @as(i32, @intFromFloat(@round(col[0] * 255.0))))))) << 16) |
+                            (@as(u32, @intCast(@max(0, @min(255, @as(i32, @intFromFloat(@round(col[1] * 255.0))))))) << 8) |
+                            @as(u32, @intCast(@max(0, @min(255, @as(i32, @intFromFloat(@round(col[2] * 255.0)))))));
+                        continue;
+                    }
                     const dpx = dst[dst_idx];
                     const da: f32 = @as(f32, @floatFromInt((dpx >> 24) & 0xFF)) / 255.0;
                     const inv_sa = 1.0 - sa;
