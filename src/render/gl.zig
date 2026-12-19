@@ -1395,23 +1395,11 @@ pub const Renderer = struct {
         win_w: i32,
         win_h: i32,
     ) void {
-        var best: ?*const indium_mod.Layer = null;
-        for (layers) |*l| {
-            const p0 = l.pet orelse continue;
-            if (p0.model == null or p0.view == null) continue;
-            if (best == null or l.z >= best.?.z) best = l;
-        }
-        const l = best orelse return;
+        const place = indium_mod.petPlacement(layers, px, py, cw, ch, win_w, win_h) orelse return;
+        if (!place.gpu_eligible) return; // CPU fallback draws the complete model
+        const l = place.layer;
         const p = l.pet.?;
         const model = &(p.model.?);
-        if (p.mvp.len != model.bones.len or p.nrm.len != model.bones.len) return;
-        const view = p.view.?;
-        if (view.w <= 0 or view.h <= 0) return;
-
-        // GPU capability gate: the EGL pet pass supports <= 4 materials
-        // (fixed texture slots). Above that, skip GPU drawing entirely
-        // and let the CPU rasterizer draw the complete model.
-        if (model.materials.len > 4) return;
         const version: u64 = p.generation;
         if (self.petVersion() != version) {
             const nmat = @min(model.materials.len, 4);
@@ -1432,32 +1420,7 @@ pub const Renderer = struct {
             }
             self.petUpload(self.gpa, model.verts, model.indices, model.parts, texes[0..nmat], unlit[0..nmat], version) catch return;
         }
-
-        const rx = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value))) + view.x;
-        const ry = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value))) + view.y;
-        // Clip to layer clip rect (motion.clip_w/h) like buildInstances vis.
-        var vx0 = rx;
-        var vy0 = ry;
-        var vx1 = rx + view.w;
-        var vy1 = ry + view.h;
-        const clip_w = @min(@as(i32, @intFromFloat(@round(l.motion.clip_w.value))), @as(i32, l.pw));
-        const clip_h = @min(@as(i32, @intFromFloat(@round(l.motion.clip_h.value))), @as(i32, l.ph));
-        const layer_x = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
-        const layer_y = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
-        vx0 = @max(vx0, layer_x);
-        vy0 = @max(vy0, layer_y);
-        vx1 = @min(vx1, @min(layer_x + clip_w, layer_x + @as(i32, l.pw)));
-        vy1 = @min(vy1, @min(layer_y + clip_h, layer_y + @as(i32, l.ph)));
-        vx0 = @max(vx0, 0);
-        vy0 = @max(vy0, 0);
-        vx1 = @min(vx1, win_w);
-        vy1 = @min(vy1, win_h);
-        if (vx1 <= vx0 or vy1 <= vy0) return;
-        // Matrices are framed for the FULL view rect: pass it whole as
-        // the viewport and let the scissor clip (never shrink the
-        // viewport to the visible part, which would rescale the pet).
-        const opacity: f32 = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0);
-        self.drawPet(p.mvp, p.nrm, p.player.accent_rgb, opacity, rx, ry, view.w, view.h, vx0, vy0, vx1 - vx0, vy1 - vy0, win_w, win_h);
+        self.drawPet(p.mvp, p.nrm, p.player.accent_rgb, place.opacity, place.view_x, place.view_y, place.view_w, place.view_h, place.clip_x, place.clip_y, place.clip_w, place.clip_h, win_w, win_h);
     }
 
     pub fn renderLayers(

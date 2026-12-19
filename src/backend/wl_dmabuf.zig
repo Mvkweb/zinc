@@ -780,123 +780,94 @@ pub const SubsurfaceDmabuf = struct {
         var pet_tex_h: [ipc.PET_MAX_MATS]u32 = @splat(0);
         var pet_tex_off: [ipc.PET_MAX_MATS]u32 = @splat(0);
         var pet_unlit: [ipc.PET_MAX_MATS]u32 = @splat(0);
-        {
-            var best: ?*const indium_mod.Layer = null;
-            for (layers) |*l| {
-                const p0 = l.pet orelse continue;
-                if (p0.model == null or p0.view == null) continue;
-                if (best == null or l.z >= best.?.z) best = l;
-            }
-            if (best) |l| {
+        if (indium_mod.petPlacement(layers, px, py, cw, ch, w, h)) |place| {
+            if (place.gpu_eligible) {
+                const l = place.layer;
                 const p = l.pet.?;
                 const model = &(p.model.?);
-                const view = p.view.?;
-                const bone_n = @min(model.bones.len, ipc.PET_MAX_BONES);
-                // GPU capability gate: > PET_MAX_MATS materials cannot
-                // go through the worker texture slots; leave the pet
-                // generation 0 (worker draws nothing) and let the CPU
-                // rasterizer draw the complete model.
-                if (bone_n > 0 and view.w > 0 and view.h > 0 and p.mvp.len >= bone_n and p.nrm.len >= bone_n and model.materials.len <= ipc.PET_MAX_MATS) {
-                    pet_generation = p.generation;
-                    pet_vert_count = @intCast(model.verts.len);
-                    pet_idx_count = @intCast(model.indices.len);
-                    pet_part_count = @intCast(model.parts.len);
-                    pet_bone_count = @intCast(bone_n);
-                    pet_accent = p.player.accent_rgb;
-                    // Descriptor is filled from the model EVERY frame
-                    // (cheap scalar copies); only geometry/texture
-                    // BYTES are version-gated below. The worker must
-                    // never depend on cached descriptor state.
-                    pet_tex_count = @intCast(@min(model.materials.len, ipc.PET_MAX_MATS));
-                    var desc_off: usize = 0;
-                    for (model.materials[0..pet_tex_count], 0..) |*m, mi| {
-                        pet_tex_w[mi] = m.tex_w;
-                        pet_tex_h[mi] = m.tex_h;
-                        pet_unlit[mi] = @intFromBool(m.unlit);
-                        if (m.tex_w == 0 or m.rgba.len == 0) {
-                            pet_tex_w[mi] = 0;
-                            pet_tex_h[mi] = 0;
-                            continue;
-                        }
-                        const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
-                        if (bytes > ipc.PET_TEX_BYTES - desc_off) {
-                            pet_tex_w[mi] = 0;
-                            pet_tex_h[mi] = 0;
-                            continue;
-                        }
-                        pet_tex_off[mi] = @intCast(desc_off);
-                        desc_off += bytes;
+                const bone_n = model.bones.len;
+                pet_generation = p.generation;
+                pet_vert_count = @intCast(model.verts.len);
+                pet_idx_count = @intCast(model.indices.len);
+                pet_part_count = @intCast(model.parts.len);
+                pet_bone_count = @intCast(bone_n);
+                pet_accent = p.player.accent_rgb;
+                // Descriptor is filled from the model EVERY frame
+                // (cheap scalar copies); only geometry/texture
+                // BYTES are version-gated below. The worker must
+                // never depend on cached descriptor state.
+                pet_tex_count = @intCast(@min(model.materials.len, ipc.PET_MAX_MATS));
+                var desc_off: usize = 0;
+                for (model.materials[0..pet_tex_count], 0..) |*m, mi| {
+                    pet_tex_w[mi] = m.tex_w;
+                    pet_tex_h[mi] = m.tex_h;
+                    pet_unlit[mi] = @intFromBool(m.unlit);
+                    if (m.tex_w == 0 or m.rgba.len == 0) {
+                        pet_tex_w[mi] = 0;
+                        pet_tex_h[mi] = 0;
+                        continue;
                     }
+                    const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
+                    if (bytes > ipc.PET_TEX_BYTES - desc_off) {
+                        pet_tex_w[mi] = 0;
+                        pet_tex_h[mi] = 0;
+                        continue;
+                    }
+                    pet_tex_off[mi] = @intCast(desc_off);
+                    desc_off += bytes;
+                }
 
-                    const layer_x = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
-                    const layer_y = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
-                    const clip_w = @min(@as(i32, @intFromFloat(@round(l.motion.clip_w.value))), @as(i32, l.pw));
-                    const clip_h = @min(@as(i32, @intFromFloat(@round(l.motion.clip_h.value))), @as(i32, l.ph));
-                    var vx0 = @max(layer_x + view.x, layer_x);
-                    var vy0 = @max(layer_y + view.y, layer_y);
-                    var vx1 = @min(layer_x + view.x + view.w, @min(layer_x + clip_w, layer_x + @as(i32, l.pw)));
-                    var vy1 = @min(layer_y + view.y + view.h, @min(layer_y + clip_h, layer_y + @as(i32, l.ph)));
-                    vx0 = @max(vx0, 0);
-                    vy0 = @max(vy0, 0);
-                    vx1 = @min(vx1, w);
-                    vy1 = @min(vy1, h);
-                    if (vx1 > vx0 and vy1 > vy0) {
-                        // Full mesh viewport every frame; clipping is
-                        // scissor-only in the worker (matrices are
-                        // framed for the full view rect).
-                        pet_x = layer_x + view.x;
-                        pet_y = layer_y + view.y;
-                        pet_w = view.w;
-                        pet_h = view.h;
-                        pet_clip_x = vx0;
-                        pet_clip_y = vy0;
-                        pet_clip_w = vx1 - vx0;
-                        pet_clip_h = vy1 - vy0;
-                        pet_opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0);
+                pet_x = place.view_x;
+                pet_y = place.view_y;
+                pet_w = place.view_w;
+                pet_h = place.view_h;
+                pet_clip_x = place.clip_x;
+                pet_clip_y = place.clip_y;
+                pet_clip_w = place.clip_w;
+                pet_clip_h = place.clip_h;
+                pet_opacity = place.opacity;
 
-                        if (!self.pet_synced or self.pet_synced_version != pet_generation) {
-                            const geom = shm_slice[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
-                            const idx_off = ipc.petGeomIndicesOffset(model.verts.len);
-                            const parts_off = ipc.petGeomPartsOffset(model.verts.len, model.indices.len);
-                            const mats_ok = parts_off + model.parts.len * @sizeOf(pet_mod.Part) <= geom.len;
-                            if (mats_ok and model.parts.len > 0) {
-                                @memcpy(geom[0 .. model.verts.len * @sizeOf(pet_mod.Vert)], std.mem.sliceAsBytes(model.verts));
-                                @memcpy(geom[idx_off..][0 .. model.indices.len * 4], std.mem.sliceAsBytes(model.indices));
-                                @memcpy(geom[parts_off..][0 .. model.parts.len * @sizeOf(pet_mod.Part)], std.mem.sliceAsBytes(model.parts));
+                if (!self.pet_synced or self.pet_synced_version != pet_generation) {
+                    const geom = shm_slice[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
+                    const idx_off = ipc.petGeomIndicesOffset(model.verts.len);
+                    const parts_off = ipc.petGeomPartsOffset(model.verts.len, model.indices.len);
+                    const mats_ok = parts_off + model.parts.len * @sizeOf(pet_mod.Part) <= geom.len;
+                    if (mats_ok and model.parts.len > 0) {
+                        @memcpy(geom[0 .. model.verts.len * @sizeOf(pet_mod.Vert)], std.mem.sliceAsBytes(model.verts));
+                        @memcpy(geom[idx_off..][0 .. model.indices.len * 4], std.mem.sliceAsBytes(model.indices));
+                        @memcpy(geom[parts_off..][0 .. model.parts.len * @sizeOf(pet_mod.Part)], std.mem.sliceAsBytes(model.parts));
 
-                                const tex_region = shm_slice[ipc.PET_TEX_OFFSET .. ipc.PET_TEX_OFFSET + ipc.PET_TEX_BYTES];
-                                var tex_off: usize = 0;
-                                const nmat = @min(model.materials.len, ipc.PET_MAX_MATS);
-                                pet_tex_count = @intCast(nmat);
-                                for (model.materials[0..nmat], 0..) |*m, mi| {
-                                    pet_unlit[mi] = @intFromBool(m.unlit);
-                                    if (m.tex_w == 0 or m.rgba.len == 0) continue;
-                                    const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
-                                    if (bytes > tex_region.len - tex_off) continue;
-                                    if (m.rgba.len < bytes) continue;
-                                    // Direct reversed-row copy into SHM (no
-                                    // temporary flipped allocation).
-                                    const stride = @as(usize, m.tex_w) * 4;
-                                    for (0..@as(usize, @intCast(m.tex_h))) |row| {
-                                        const src_row = @as(usize, @intCast(m.tex_h - 1 - @as(u32, @intCast(row))));
-                                        @memcpy(tex_region[tex_off + row * stride ..][0..stride], m.rgba[src_row * stride ..][0..stride]);
-                                    }
-                                    pet_tex_w[mi] = m.tex_w;
-                                    pet_tex_h[mi] = m.tex_h;
-                                    pet_tex_off[mi] = @intCast(tex_off);
-                                    tex_off += bytes;
-                                }
-                                self.pet_synced_version = pet_generation;
-                                self.pet_synced = true;
+                        const tex_region = shm_slice[ipc.PET_TEX_OFFSET .. ipc.PET_TEX_OFFSET + ipc.PET_TEX_BYTES];
+                        var tex_off: usize = 0;
+                        const nmat = @min(model.materials.len, ipc.PET_MAX_MATS);
+                        pet_tex_count = @intCast(nmat);
+                        for (model.materials[0..nmat], 0..) |*m, mi| {
+                            pet_unlit[mi] = @intFromBool(m.unlit);
+                            if (m.tex_w == 0 or m.rgba.len == 0) continue;
+                            const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
+                            if (bytes > tex_region.len - tex_off) continue;
+                            if (m.rgba.len < bytes) continue;
+                            // Direct reversed-row copy into SHM (no
+                            // temporary flipped allocation).
+                            const stride = @as(usize, m.tex_w) * 4;
+                            for (0..@as(usize, @intCast(m.tex_h))) |row| {
+                                const src_row = @as(usize, @intCast(m.tex_h - 1 - @as(u32, @intCast(row))));
+                                @memcpy(tex_region[tex_off + row * stride ..][0..stride], m.rgba[src_row * stride ..][0..stride]);
                             }
+                            pet_tex_w[mi] = m.tex_w;
+                            pet_tex_h[mi] = m.tex_h;
+                            pet_tex_off[mi] = @intCast(tex_off);
+                            tex_off += bytes;
                         }
-
-                        const mats_dst: [*]f32 = @ptrCast(@alignCast(shm_slice.ptr + ipc.PET_MATS_OFFSET));
-                        for (0..bone_n) |i| {
-                            @memcpy(mats_dst[i * 16 ..][0..16], &p.mvp[i]);
-                            @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &p.nrm[i]);
-                        }
+                        self.pet_synced_version = pet_generation;
+                        self.pet_synced = true;
                     }
+                }
+
+                const mats_dst: [*]f32 = @ptrCast(@alignCast(shm_slice.ptr + ipc.PET_MATS_OFFSET));
+                for (0..bone_n) |i| {
+                    @memcpy(mats_dst[i * 16 ..][0..16], &p.mvp[i]);
+                    @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &p.nrm[i]);
                 }
             }
         }

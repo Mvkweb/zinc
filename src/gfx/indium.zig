@@ -350,6 +350,75 @@ pub const CommandKind = enum {
     clear,
 };
 
+/// Resolved GPU pet placement for one frame: the topmost eligible
+/// pet layer, its full mesh viewport, the independent scissor clip
+/// rect, and layer opacity. Borrowed result — no allocation, no
+/// model copy. Limitation (retained): GPU paths draw only the
+/// topmost pet as a dedicated pass after 2D; arbitrary interleaved
+/// z-order would need offscreen compositing.
+pub const PetPlacement = struct {
+    layer: *const Layer,
+    view_x: i32,
+    view_y: i32,
+    view_w: i32,
+    view_h: i32,
+    clip_x: i32,
+    clip_y: i32,
+    clip_w: i32,
+    clip_h: i32,
+    opacity: f32,
+    gpu_eligible: bool,
+};
+
+/// Shared topmost-pet selection + placement for both GPU backends
+/// (EGL drawPetLayers and the dmabuf producer): one eligibility
+/// decision (<= 4 materials, <= 256 bones, matrices sized), full
+/// viewport plus scissor clip, layer opacity. Null when no pet is
+/// visible (no pet layer, invalid view, or empty clip).
+pub fn petPlacement(layers: []const Layer, px: i32, py: i32, cw: i32, ch: i32, win_w: i32, win_h: i32) ?PetPlacement {
+    var best: ?*const Layer = null;
+    for (layers) |*l| {
+        const p = l.pet orelse continue;
+        if (p.model == null or p.view == null) continue;
+        if (best == null or l.z >= best.?.z) best = l;
+    }
+    const l = best orelse return null;
+    const p = l.pet.?;
+    const model = &(p.model.?);
+    const view = p.view.?;
+    if (view.w <= 0 or view.h <= 0) return null;
+
+    const layer_x = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
+    const layer_y = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
+    const rx = layer_x + view.x;
+    const ry = layer_y + view.y;
+    const clip_w = @min(@as(i32, @intFromFloat(@round(l.motion.clip_w.value))), @as(i32, l.pw));
+    const clip_h = @min(@as(i32, @intFromFloat(@round(l.motion.clip_h.value))), @as(i32, l.ph));
+    var vx0 = @max(rx, layer_x);
+    var vy0 = @max(ry, layer_y);
+    var vx1 = @min(rx + view.w, @min(layer_x + clip_w, layer_x + @as(i32, l.pw)));
+    var vy1 = @min(ry + view.h, @min(layer_y + clip_h, layer_y + @as(i32, l.ph)));
+    vx0 = @max(vx0, 0);
+    vy0 = @max(vy0, 0);
+    vx1 = @min(vx1, win_w);
+    vy1 = @min(vy1, win_h);
+    if (vx1 <= vx0 or vy1 <= vy0) return null;
+
+    return .{
+        .layer = l,
+        .view_x = rx,
+        .view_y = ry,
+        .view_w = view.w,
+        .view_h = view.h,
+        .clip_x = vx0,
+        .clip_y = vy0,
+        .clip_w = vx1 - vx0,
+        .clip_h = vy1 - vy0,
+        .opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0),
+        .gpu_eligible = model.materials.len <= 4 and model.bones.len <= 256 and p.mvp.len == model.bones.len and p.nrm.len == model.bones.len,
+    };
+}
+
 pub fn Registry(comptime cfg: config_mod.Config) type {
     return struct {
         gpa: std.mem.Allocator,
@@ -424,18 +493,6 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 if (l.id == id) return l;
             }
             return null;
-        }
-
-        /// Topmost pet layer for single-pet GPU transports (zinc-gpu SHM
-        /// holds one pet). The CPU rasterizer draws every pet layer.
-        pub fn petGpuLayer(self: *Self) ?*Layer {
-            var best: ?*Layer = null;
-            for (self.layers.items) |*l| {
-                const p = l.pet orelse continue;
-                if (p.model == null or p.view == null) continue;
-                if (best == null or l.z >= best.?.z) best = l;
-            }
-            return best;
         }
 
         /// Get or lazily create the layer's pet state. Null on OOM
