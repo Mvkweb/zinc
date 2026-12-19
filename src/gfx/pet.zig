@@ -127,6 +127,9 @@ pub const Anim = struct {
     fit_max: Vec3 = .{ 8, 24, 8 },
 
     tracks: []Track = &.{},
+    /// Prepared bone -> track index (see Model.prepareTrackIndex);
+    /// empty on borrowed fixtures, where lookup falls back to linear.
+    track_by_bone: []u16 = &.{},
 
     pub fn deinit(
         self: *Anim,
@@ -136,6 +139,7 @@ pub const Anim = struct {
             track.deinit(gpa);
         }
 
+        gpa.free(self.track_by_bone);
         gpa.free(self.tracks);
         gpa.free(self.name);
 
@@ -320,6 +324,26 @@ pub const Model = struct {
 
             anim.fit_min = mn;
             anim.fit_max = mx;
+        }
+    }
+
+    /// Build per-animation bone->track index tables (u16 track
+    /// indices, maxInt(u16) = no track; first track for a bone wins,
+    /// matching linear-search semantics). Derived data only — never
+    /// serialized. Safe to call repeatedly (old tables freed).
+    pub fn prepareTrackIndex(self: *Model, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+        for (self.anims) |*anim| {
+            const table = try gpa.alloc(u16, self.bones.len);
+            errdefer gpa.free(table);
+            @memset(table, std.math.maxInt(u16));
+            for (anim.tracks, 0..) |*track, ti| {
+                const bone: usize = track.bone;
+                if (bone < table.len and table[bone] == std.math.maxInt(u16)) {
+                    table[bone] = @intCast(ti);
+                }
+            }
+            if (anim.track_by_bone.len > 0) gpa.free(anim.track_by_bone);
+            anim.track_by_bone = table;
         }
     }
 
@@ -560,8 +584,14 @@ fn blendAngles(a: Vec3, b: Vec3, t: f32) Vec3 {
     return out;
 }
 
-fn trackFor(anim: Anim, bone: u32) ?Track {
-    for (anim.tracks) |tr| {
+fn trackFor(anim: *const Anim, bone: usize) ?*const Track {
+    if (anim.track_by_bone.len > bone) {
+        const idx = anim.track_by_bone[bone];
+        if (idx == std.math.maxInt(u16)) return null;
+        return &anim.tracks[idx];
+    }
+    // No prepared index (borrowed fixtures): linear search.
+    for (anim.tracks) |*tr| {
         if (tr.bone == bone) return tr;
     }
     return null;
@@ -590,7 +620,7 @@ pub fn evalWorld(
         var dscl: Vec3 = .{ 1, 1, 1 };
 
         if (cur) |a| {
-            if (trackFor(a, @intCast(bi))) |tr| {
+            if (trackFor(&a, @intCast(bi))) |tr| {
                 if (tr.position) |ch| dpos = sampleChannel(ch.keys, ct) orelse dpos;
                 if (tr.rotation) |ch| drot = sampleChannel(ch.keys, ct) orelse drot;
                 if (tr.scale) |ch| dscl = sampleChannel(ch.keys, ct) orelse dscl;
@@ -600,7 +630,7 @@ pub fn evalWorld(
             var ppos: Vec3 = .{ 0, 0, 0 };
             var prot: Vec3 = .{ 0, 0, 0 };
             var pscl: Vec3 = .{ 1, 1, 1 };
-            if (trackFor(prev.?, @intCast(bi))) |tr| {
+            if (trackFor(&prev.?, @intCast(bi))) |tr| {
                 if (tr.position) |ch| ppos = sampleChannel(ch.keys, pt) orelse ppos;
                 if (tr.rotation) |ch| prot = sampleChannel(ch.keys, pt) orelse prot;
                 if (tr.scale) |ch| pscl = sampleChannel(ch.keys, pt) orelse pscl;
@@ -1525,6 +1555,7 @@ pub fn decodeBlob(
         }
     }
 
+    try model.prepareTrackIndex(gpa);
     try model.ensureDecoded(gpa);
 
     return model;
@@ -2518,4 +2549,46 @@ test "software render opacity zero leaves destination unchanged" {
         if (px != 0xFF202020) changed = true;
     }
     try std.testing.expect(changed);
+}
+
+test "track index matches linear search semantics" {
+    const gpa = std.testing.allocator;
+
+    var keys = [_]Key{.{ .t = 0, .v = .{ 0, 0, 0 } }};
+    var tracks = [_]Track{
+        .{ .bone = 1, .rotation = .{ .keys = keys[0..] } },
+        .{ .bone = 0, .position = .{ .keys = keys[0..] } },
+        // Duplicate bone: first track must win.
+        .{ .bone = 1, .scale = .{ .keys = keys[0..] } },
+    };
+    var anims = [_]Anim{
+        .{ .name = "idle", .tracks = tracks[0..] },
+    };
+    var bones = [_]Bone{
+        .{ .name = "root" },
+        .{ .name = "child", .parent = 0 },
+        .{ .name = "leaf", .parent = 1 },
+    };
+    var model = Model{ .bones = bones[0..], .anims = anims[0..] };
+
+    // Before preparation the linear fallback finds the same tracks.
+    const anim = &model.anims[0];
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(trackFor(anim, 1).?) - @intFromPtr(&tracks[0]));
+
+    try model.prepareTrackIndex(gpa);
+    defer {
+        for (model.anims) |*a| {
+            gpa.free(a.track_by_bone);
+            a.track_by_bone = &.{};
+        }
+    }
+
+    const prepared = &model.anims[0];
+    try std.testing.expectEqual(@as(u16, 0), prepared.track_by_bone[1]);
+    try std.testing.expectEqual(@as(u16, 1), prepared.track_by_bone[0]);
+    try std.testing.expectEqual(std.math.maxInt(u16), prepared.track_by_bone[2]);
+    try std.testing.expect(trackFor(prepared, 1) == &prepared.tracks[0]);
+    try std.testing.expect(trackFor(prepared, 0) == &prepared.tracks[1]);
+    try std.testing.expect(trackFor(prepared, 2) == null);
+    try std.testing.expect(trackFor(prepared, 99) == null);
 }
