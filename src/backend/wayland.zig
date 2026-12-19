@@ -168,6 +168,7 @@ const scrollbar_mod = @import("../render/scrollbar.zig");
 const placeholder_mod = @import("../gfx/placeholder.zig");
 const kitty_mod = @import("../gfx/kitty.zig");
 const indium_mod = @import("../gfx/indium.zig");
+const pet_mod = @import("../gfx/pet.zig");
 const pool_mod = @import("../gfx/image_pool.zig");
 const search_mod = @import("../term/search.zig");
 const filelink_mod = @import("../term/filelink.zig");
@@ -2187,6 +2188,27 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                         const a: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(ln.op)) * cov));
                                         if (a == 0) continue;
                                         l.bitmap[row_off + @as(usize, @intCast(xx))] = software.blendPremult(l.bitmap[row_off + @as(usize, @intCast(xx))], software.premult(ln.rgb, a));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .mesh => |m| {
+                        if (cfg.indium) {
+                            if (l.pet) |p| {
+                                if (p.model) |*model| {
+                                    self.ctx.indium.petEnsureMats(l);
+                                    const inside = m.x >= 0 and m.y >= 0 and m.w > 0 and m.h > 0 and
+                                        m.x + m.w <= @as(i32, @intCast(W)) and m.y + m.h <= @as(i32, @intCast(H));
+                                    if (inside and p.mvp.len == model.bones.len and p.nrm.len == model.bones.len) {
+                                        const need = @as(usize, @intCast(m.w)) * @as(usize, @intCast(m.h));
+                                        if (p.depth.len < need) {
+                                            if (p.depth.len > 0) self.gpa.free(p.depth);
+                                            p.depth = self.gpa.alloc(f32, need) catch &.{};
+                                        }
+                                        if (p.depth.len >= need) {
+                                            pet_mod.renderSoftware(model, p.mvp, p.nrm, l.bitmap, W, m.x, m.y, m.w, m.h, p.depth, .{ .accent_rgb = p.player.accent_rgb, .opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0) });
+                                        }
                                     }
                                 }
                             }

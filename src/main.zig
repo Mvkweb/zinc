@@ -459,6 +459,7 @@ test {
     _ = @import("gfx/sixel.zig");
     _ = @import("gfx/kitty.zig");
     _ = @import("gfx/indium.zig");
+    _ = @import("gfx/pet.zig");
     _ = @import("gfx/placeholder.zig");
     _ = @import("font/ttf.zig");
     _ = @import("font/ft.zig");

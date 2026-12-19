@@ -230,6 +230,47 @@ pub fn writeDelete(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, id: u16, exi
     try appendFmt(buf, gpa, "\x1b_I;d;id={d};exit={s};dur={d:.0}\x1b\\", .{ id, exit_kind.wireName(), dur_ms });
 }
 
+/// One chunk of a pet model blob upload (`ESC _ I;p;...data=<b64> ESC \`).
+/// Chunks are sent in order; `offset` is the byte offset of `raw` inside
+/// the full blob, `total_bytes` the full blob length. The final chunk
+/// (offset+len == total_bytes) completes the upload on the zinc side.
+pub fn writePetChunk(
+    buf: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    id: u16,
+    offset: usize,
+    total_bytes: usize,
+    raw: []const u8,
+) !void {
+    try appendFmt(buf, gpa, "\x1b_I;p;id={d};of={d};tot={d};data=", .{ id, offset, total_bytes });
+    const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
+    const old_len = buf.items.len;
+    try buf.resize(gpa, old_len + enc_len);
+    _ = std.base64.standard.Encoder.encode(buf.items[old_len..], raw);
+    try buf.appendSlice(gpa, "\x1b\\");
+}
+
+/// Pet pose update without re-sending draw ops (`ESC _ I;P;... ESC \`).
+/// `anim` is the animation clip name (empty = keep current).
+pub fn writePetPose(
+    buf: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    id: u16,
+    anim: []const u8,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+    accent_rgb: u32,
+    spin: bool,
+) !void {
+    try appendFmt(
+        buf,
+        gpa,
+        "\x1b_I;P;id={d};anim={s};yaw={d:.1};pitch={d:.1};zoom={d:.2};accent={x:0>6};spin={d}\x1b\\",
+        .{ id, anim, yaw_deg, pitch_deg, zoom, accent_rgb & 0xFFFFFF, @intFromBool(spin) },
+    );
+}
+
 /// Streaming parser for stdin bytes: separates normal terminal keys/CSI/UTF-8
 /// from Indium APC replies (`ESC _ I;... ESC \`).
 pub const InputParser = struct {

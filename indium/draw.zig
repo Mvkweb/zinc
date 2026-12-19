@@ -314,6 +314,33 @@ pub const DrawList = struct {
         _ = std.base64.standard.Encoder.encode(self.buf.items[old_len..], msg);
     }
 
+    /// 3D pet mesh viewport op. Geometry/texture are uploaded separately
+    /// via `protocol.writePetChunk`; this op places the viewport and
+    /// declares animation intent. `anim` is a clip name, or "" for the
+    /// rest pose. NOTE the asymmetry with pose updates
+    /// (`protocol.writePetPose`), where "" means "keep current": a mesh
+    /// op always carries intent, a pose op only carries changes. Do not
+    /// "normalize" the two.
+    pub fn mesh(
+        self: *DrawList,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        zoom: f32,
+        accent_rgb: u32,
+        anim: []const u8,
+    ) !void {
+        try proto.appendFmt(
+            &self.buf,
+            self.gpa,
+            "|M,{d},{d},{d},{d},{d:.1},{d:.1},{d:.2},{x:0>6},{s}",
+            .{ x, y, w, h, yaw_deg, pitch_deg, zoom, accent_rgb & 0xFFFFFF, anim },
+        );
+    }
+
     pub fn finishLayer(self: *DrawList) ![]const u8 {
         try self.buf.appendSlice(self.gpa, "\x1b\\");
         return self.buf.items;

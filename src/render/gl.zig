@@ -11,6 +11,12 @@ const atlas_mod = @import("../font/atlas.zig");
 const ft_mod = @import("../font/ft.zig");
 const utf8_mod = @import("../util/utf8.zig");
 const software = @import("software.zig");
+const pet_mod = @import("../gfx/pet.zig");
+const pet_gl = @import("pet_gl.zig");
+
+pub const PetGpu = pet_gl.PetGpu;
+pub const PetTexUpload = pet_gl.PetTexUpload;
+pub const flipRgbaRows = pet_gl.flipRgbaRows;
 
 pub const GLuint = c_uint;
 pub const GLint = c_int;
@@ -53,10 +59,18 @@ pub const GL_LINEAR: GLint = 0x2601;
 pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 pub const GL_RENDERER: GLenum = 0x1F01;
+pub const GL_DEPTH_TEST: GLenum = 0x0B71;
+pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_LESS: GLenum = 0x0201; // GL_SCISSOR_TEST is defined above.
+pub const GL_DEPTH_BUFFER_BIT: GLenum = 0x0100;
+pub const GL_TRIANGLES: GLenum = 0x0004;
+pub const GL_UNSIGNED_INT: GLenum = 0x1405;
+pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 
 pub const Procs = struct {
     getString: *const fn (GLenum) callconv(.c) ?[*:0]const u8,
     viewport: *const fn (GLint, GLint, GLsizei, GLsizei) callconv(.c) void,
+    scissor: *const fn (GLint, GLint, GLsizei, GLsizei) callconv(.c) void,
     clearColor: *const fn (f32, f32, f32, f32) callconv(.c) void,
     clear: *const fn (GLenum) callconv(.c) void,
     enable: *const fn (GLenum) callconv(.c) void,
@@ -99,6 +113,13 @@ pub const Procs = struct {
     texParameteri: *const fn (GLenum, GLenum, GLint) callconv(.c) void,
     texImage2D: *const fn (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, ?*const anyopaque) callconv(.c) void,
     texSubImage2D: *const fn (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, ?*const anyopaque) callconv(.c) void,
+
+    // 3D pet mesh pass (PetGpu below).
+    uniform3f: *const fn (GLint, f32, f32, f32) callconv(.c) void,
+    uniformMatrix4fv: *const fn (GLint, GLsizei, GLboolean, [*]const f32) callconv(.c) void,
+    drawElements: *const fn (GLenum, GLsizei, GLenum, usize) callconv(.c) void,
+    depthFunc: *const fn (GLenum) callconv(.c) void,
+    depthMask: *const fn (GLboolean) callconv(.c) void,
 };
 
 pub const OpKind = enum(u8) {
@@ -612,6 +633,7 @@ pub const Renderer = struct {
     u_atlas_texel: GLint = -1,
     flip_y: bool = false,
     instances: std.ArrayList(Instance) = .empty,
+    pet: ?PetGpu = null,
 
     const Self = @This();
 
@@ -694,6 +716,7 @@ pub const Renderer = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        if (self.pet) |*p| p.deinit(self.gpa);
         self.instances.deinit(self.gpa);
         if (self.atlas_tex != 0) self.gl.deleteTextures(1, @ptrCast(&self.atlas_tex));
         if (self.color_tex != 0) self.gl.deleteTextures(1, @ptrCast(&self.color_tex));
@@ -1215,6 +1238,7 @@ pub const Renderer = struct {
                             });
                         }
                     },
+                    .mesh => {}, // 3D pet: drawn by the PetGpu pass after instanced 2D
                     .switch_toggle => |sw| {
                         const el = if (sw.slot < l.sw_elapsed_ms.len and l.sw_active[sw.slot])
                             l.sw_elapsed_ms[sw.slot]
@@ -1307,6 +1331,98 @@ pub const Renderer = struct {
         self.gl.bindVertexArray(0);
     }
 
+    fn ensurePet(self: *Self) !*PetGpu {
+        if (self.pet) |*p| return p;
+        self.pet = try PetGpu.init(self.gpa, self.gl);
+        return &self.pet.?;
+    }
+
+    /// Upload pet geometry/textures (version-gated by caller via
+    /// `petVersion()`), then draw. Textures must be GL row order
+    /// (bottom row first); use `flipRgbaRows` for image-top-first data.
+    pub fn petUpload(
+        self: *Self,
+        gpa: std.mem.Allocator,
+        verts: []const pet_mod.Vert,
+        indices: []const u32,
+        parts: []const pet_mod.Part,
+        texes: []const PetTexUpload,
+        unlit: []const bool,
+        version: u64,
+    ) !void {
+        const p = try self.ensurePet();
+        try p.upload(gpa, verts, indices, parts, texes, unlit, version);
+    }
+
+    pub fn petVersion(self: *Self) u64 {
+        if (self.pet) |p| return p.geo_version;
+        return 0;
+    }
+
+    /// Draw the uploaded pet with per-bone matrices into a screen rect
+    /// (top-left origin pixel coords, same as instanced 2D).
+    pub fn drawPet(
+        self: *Self,
+        bone_mvp: []const pet_mod.Mat4,
+        bone_nrm: []const pet_mod.Mat4,
+        accent_rgb: u32,
+        opacity: f32,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32,
+        win_w: i32,
+        win_h: i32,
+    ) void {
+        const p = &(self.pet orelse return);
+        p.draw(bone_mvp, bone_nrm, accent_rgb, opacity, rx, ry, rw, rh, clip_x, clip_y, clip_w, clip_h, win_w, win_h);
+    }
+
+    /// In-process EGL path: find the topmost pet layer, upload on version
+    /// change, and draw it over the 2D instances. Call after
+    /// `submitInstances`, before swap.
+    pub fn drawPetLayers(
+        self: *Self,
+        layers: []const indium_mod.Layer,
+        px: i32,
+        py: i32,
+        cw: i32,
+        ch: i32,
+        win_w: i32,
+        win_h: i32,
+    ) void {
+        const place = indium_mod.petPlacement(layers, px, py, cw, ch, win_w, win_h) orelse return;
+        if (!place.gpu_eligible) return; // CPU fallback draws the complete model
+        const l = place.layer;
+        const p = l.pet.?;
+        const model = &(p.model.?);
+        const version: u64 = p.generation;
+        if (self.petVersion() != version) {
+            const nmat = @min(model.materials.len, 4);
+            var texes: [4]PetTexUpload = undefined;
+            var flipped: [4][]u8 = @splat(&.{});
+            defer for (flipped) |f| {
+                if (f.len > 0) self.gpa.free(f);
+            };
+            var unlit: [4]bool = @splat(false);
+            for (model.materials[0..nmat], 0..) |*m, mi| {
+                // Slots stay aligned with material indices; invalid
+                // materials become empty placeholders (texture 0).
+                texes[mi] = .{ .w = 0, .h = 0, .rgba = &.{} };
+                if (m.tex_w == 0 or m.rgba.len == 0) continue;
+                flipped[mi] = flipRgbaRows(self.gpa, m.rgba, m.tex_w, m.tex_h) catch continue;
+                texes[mi] = .{ .w = m.tex_w, .h = m.tex_h, .rgba = flipped[mi] };
+                unlit[mi] = m.unlit;
+            }
+            self.petUpload(self.gpa, model.verts, model.indices, model.parts, texes[0..nmat], unlit[0..nmat], version) catch return;
+        }
+        self.drawPet(p.mvp, p.nrm, p.player.accent_rgb, place.opacity, place.view_x, place.view_y, place.view_w, place.view_h, place.clip_x, place.clip_y, place.clip_w, place.clip_h, win_w, win_h);
+    }
+
     pub fn renderLayers(
         self: *Self,
         layers: []const indium_mod.Layer,
@@ -1323,6 +1439,14 @@ pub const Renderer = struct {
         self.submitInstances(self.instances.items, win_w, win_h);
     }
 };
+
+comptime {
+    // SHM/IPC geometry packing (gpu_ipc.petGeom*Offset) assumes these
+    // exact layouts; fail compilation loudly if the engine types move.
+    if (@sizeOf(pet_mod.Vert) != 32) @compileError("Unexpected pet vertex layout");
+    if (@sizeOf(pet_mod.Part) != 24) @compileError("Unexpected pet part layout");
+    if (@sizeOf(pet_mod.Mat4) != 64) @compileError("Unexpected pet matrix layout");
+}
 
 test "gl instance layout matches shader vec4 stride" {
     try std.testing.expectEqual(@as(usize, 144), @sizeOf(Instance));
