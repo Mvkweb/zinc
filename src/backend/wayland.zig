@@ -2711,7 +2711,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (cfg.ime) {
                 const had_focus = self.ime.focused;
                 self.imeDisable();
-                self.ime_rect_sent = .{ std.math.minInt(i32), 0, 0, 0 };
                 if (had_focus) {
                     self.ime.focused = true;
                     self.imeEnable();
@@ -5253,9 +5252,32 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ime.serial += 1;
         }
 
+        /// Protocol state is invalidated by enter/disable: the next batch
+        /// must resend surrounding text and the cursor rectangle even when
+        /// they compare equal to what was sent before focus was lost.
+        fn imeInvalidateSent(self: *Self) void {
+            self.ime.forgetSent();
+            self.ime_rect_sent = .{ std.math.minInt(i32), 0, 0, 0 };
+        }
+
+        /// Change-gated resync used after done(): fcitx5 acks every commit
+        /// with a forced done, so resending unchanged state loops forever
+        /// (#44). Sends only when surrounding text or the cursor rect
+        /// actually moved; the enable path uses imeSendState directly.
+        fn imeSyncState(self: *Self) void {
+            if (!cfg.ime or self.ti == null or !self.ime.focused) return;
+            var buf: [ime_mod.MAX_TEXT]u8 = undefined;
+            const s = ime_mod.surroundingText(&self.ctx.grid, self.ctx.cursor_col, self.ctx.cursor_row, &buf);
+            const r = self.imeRectNow();
+            if (self.ime.sentMatches(buf[0..s.cursor], buf[s.cursor..s.len]) and
+                std.mem.eql(i32, &r, &self.ime_rect_sent)) return;
+            self.imeSendState();
+        }
+
         fn imeEnable(self: *Self) void {
             if (!cfg.ime or self.ti == null or !self.ime.focused) return;
             self.ime.resetAll();
+            self.imeInvalidateSent();
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.ENABLE);
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.SET_CONTENT_TYPE, P.text_input.HINT_NONE, P.text_input.PURPOSE_TERMINAL);
             self.imeSendState();
@@ -5264,6 +5286,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn imeDisable(self: *Self) void {
             if (!cfg.ime or self.ti == null) return;
             self.ime.resetAll();
+            self.imeInvalidateSent();
             self.ime.focused = false;
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.DISABLE);
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.COMMIT);
@@ -8389,8 +8412,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.ctx.grid.markRowsDirty(self.ctx.cursor_row, self.ctx.cursor_row);
                 self.needs_render = true;
             }
-            // Refresh surrounding context for the IME's next batch.
-            self.imeSendState();
+            // Refresh surrounding context for the IME's next batch, but
+            // only when it changed: an unconditional resend loops forever
+            // against fcitx5, which acks every commit with a done (#44).
+            self.imeSyncState();
         }
 
         fn appOnKey(data: ?*anyopaque, kb: ?*P.Keyboard, serial: u32, time: u32, key: u32, key_state: u32) callconv(.c) void {

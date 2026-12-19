@@ -582,7 +582,9 @@ pub const text_input = struct {
     /// (foot parity: tells the IME not to offer autocorrect-style help).
     pub const HINT_NONE: u32 = 0;
     pub const PURPOSE_TERMINAL: u32 = 13;
-    pub const CHANGE_CAUSE_INPUT_METHOD: u32 = 1;
+    /// change_cause enum (protocol XML): input_method=0, other=1.
+    pub const CHANGE_CAUSE_INPUT_METHOD: u32 = 0;
+    pub const CHANGE_CAUSE_OTHER: u32 = 1;
 
     var types_get_text_input = [_]?*const c.wl_interface{ null, null };
     var manager_methods = [_]c.wl_message{
