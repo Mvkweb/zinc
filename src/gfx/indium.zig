@@ -209,6 +209,42 @@ pub const LayerSpec = struct {
     has_ops: bool = false,
 };
 
+/// Per-layer 3D pet state (mesh op), lazily allocated on first pet
+/// use so ordinary layers pay one pointer instead of ~420 bytes
+/// (measured: Layer was 848B with pet fields inline, roughly half
+/// pet state). Generation assignment stays registry-wide
+/// (Registry.next_pet_generation); this holds only the assigned
+/// generation. Geometry arrives as `I;p` base64 chunks into `blob`,
+/// decodes to `model`, and animates locally (`player`) at vsync —
+/// zero PTY traffic per frame.
+pub const PetState = struct {
+    blob: std.ArrayList(u8) = .empty,
+    blob_total: usize = 0,
+    model: ?pet_mod.Model = null,
+    player: pet_mod.Player = .{},
+    view: ?PetView = null,
+    /// Pending anim request awaiting model install: null = none
+    /// requested (install defaults idle/first), non-null = requested
+    /// (empty slice = rest pose), freed on consume.
+    pending_anim: ?[]u8 = null,
+    world: []pet_mod.Mat4 = &.{},
+    mvp: []pet_mod.Mat4 = &.{},
+    nrm: []pet_mod.Mat4 = &.{},
+    depth: []f32 = &.{}, // CPU rasterizer scratch (wayland.zig)
+    generation: u64 = 0,
+    gpu_dirty: bool = true,
+
+    pub fn deinit(self: *PetState, gpa: std.mem.Allocator) void {
+        self.blob.deinit(gpa);
+        if (self.model) |*m| m.deinit(gpa);
+        if (self.pending_anim) |pending| gpa.free(pending);
+        if (self.world.len > 0) gpa.free(self.world);
+        if (self.mvp.len > 0) gpa.free(self.mvp);
+        if (self.nrm.len > 0) gpa.free(self.nrm);
+        if (self.depth.len > 0) gpa.free(self.depth);
+    }
+};
+
 pub const Layer = struct {
     id: u16,
     z: i16 = 10,
@@ -251,26 +287,8 @@ pub const Layer = struct {
     bitmap_h: u16 = 0,
     bitmap_dirty: bool = true,
 
-    /// --- 3D pet (mesh op) state -------------------------------------------
-    /// Geometry arrives as `I;p` base64 chunks into `pet_blob`, decodes to
-    /// `pet_model`, and animates locally (`pet_player`) at vsync — zero PTY
-    /// traffic per frame. `pet_mvp`/`pet_nrm` are refreshed by the registry
-    /// step (and on demand by the CPU rasterizer).
-    pet_blob: std.ArrayList(u8) = .empty,
-    pet_blob_total: usize = 0,
-    pet_model: ?pet_mod.Model = null,
-    pet_player: pet_mod.Player = .{},
-    pet_view: ?PetView = null,
-    /// Pending anim request awaiting model install: null = none
-    /// requested (install defaults idle/first), non-null = requested
-    /// (empty slice = rest pose), freed on consume.
-    pet_pending_anim: ?[]u8 = null,
-    pet_world: []pet_mod.Mat4 = &.{},
-    pet_mvp: []pet_mod.Mat4 = &.{},
-    pet_nrm: []pet_mod.Mat4 = &.{},
-    pet_depth: []f32 = &.{}, // CPU rasterizer scratch (wayland.zig)
-    pet_generation: u64 = 0,
-    pet_gpu_dirty: bool = true,
+    /// 3D pet (mesh op) state, lazily allocated (see PetState).
+    pet: ?*PetState = null,
 
     /// Previous frame's drawn screen bounding box (including shadow margin)
     /// for surgical base-grid dirtying.
@@ -284,13 +302,10 @@ pub const Layer = struct {
         self.ops.deinit(gpa);
         self.text_pool.deinit(gpa);
         if (self.bitmap.len > 0) gpa.free(self.bitmap);
-        self.pet_blob.deinit(gpa);
-        if (self.pet_model) |*m| m.deinit(gpa);
-        if (self.pet_pending_anim) |pending| gpa.free(pending);
-        if (self.pet_world.len > 0) gpa.free(self.pet_world);
-        if (self.pet_mvp.len > 0) gpa.free(self.pet_mvp);
-        if (self.pet_nrm.len > 0) gpa.free(self.pet_nrm);
-        if (self.pet_depth.len > 0) gpa.free(self.pet_depth);
+        if (self.pet) |p| {
+            p.deinit(gpa);
+            gpa.destroy(p);
+        }
         self.* = undefined;
     }
 
@@ -388,8 +403,10 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
             for (self.layers.items) |*l| {
                 if (l.bitmap_dirty or l.exiting or !l.motion.settled() or l.fx_active) return false;
                 for (l.sw_active) |act| if (act) return false;
-                if (l.pet_model) |*m| {
-                    if (l.pet_player.active(m)) return false;
+                if (l.pet) |p| {
+                    if (p.model) |*m| {
+                        if (p.player.active(m)) return false;
+                    }
                 }
             }
             return true;
@@ -414,74 +431,88 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
         pub fn petGpuLayer(self: *Self) ?*Layer {
             var best: ?*Layer = null;
             for (self.layers.items) |*l| {
-                if (l.pet_model == null or l.pet_view == null) continue;
+                const p = l.pet orelse continue;
+                if (p.model == null or p.view == null) continue;
                 if (best == null or l.z >= best.?.z) best = l;
             }
             return best;
         }
 
+        /// Get or lazily create the layer's pet state. Null on OOM
+        /// (pet ops are best-effort visuals; callers skip).
+        fn ensurePet(self: *Self, l: *Layer) ?*PetState {
+            if (l.pet) |p| return p;
+            const p = self.gpa.create(PetState) catch return null;
+            p.* = .{};
+            l.pet = p;
+            return p;
+        }
+
         pub fn petSetAnim(self: *Self, l: *Layer, name: []const u8) void {
-            if (l.pet_model) |*model| {
+            const p = self.ensurePet(l) orelse return;
+            if (p.model) |*model| {
                 if (name.len == 0) {
                     // Mesh-op rest request (pose ops never call with ""):
                     // seat the rest pose immediately, no crossfade.
-                    l.pet_player.selectInitialAnim(model, null);
-                    if (l.pet_pending_anim) |pending| {
+                    p.player.selectInitialAnim(model, null);
+                    if (p.pending_anim) |pending| {
                         self.gpa.free(pending);
-                        l.pet_pending_anim = null;
+                        p.pending_anim = null;
                     }
                     return;
                 }
                 if (model.findAnim(name) != null) {
-                    if (l.pet_pending_anim) |pending| {
+                    if (p.pending_anim) |pending| {
                         self.gpa.free(pending);
-                        l.pet_pending_anim = null;
+                        p.pending_anim = null;
                     }
-                    _ = l.pet_player.setAnimName(model, name);
+                    _ = p.player.setAnimName(model, name);
                     return;
                 }
             }
             const dup = self.gpa.dupe(u8, name) catch return;
-            if (l.pet_pending_anim) |pending| self.gpa.free(pending);
-            l.pet_pending_anim = dup;
+            if (p.pending_anim) |pending| self.gpa.free(pending);
+            p.pending_anim = dup;
         }
 
         /// Refresh world/MVP/normal matrices from the current player pose.
         pub fn petEnsureMats(self: *Self, l: *Layer) void {
             _ = self;
-            const model = &(l.pet_model orelse return);
-            if (l.pet_world.len != model.bones.len) return;
-            const aspect: f32 = if (l.pet_view) |v| blk: {
+            const p = l.pet orelse return;
+            const model = &(p.model orelse return);
+            if (p.world.len != model.bones.len) return;
+            const aspect: f32 = if (p.view) |v| blk: {
                 if (v.h <= 0) break :blk 1.0;
                 break :blk @as(f32, @floatFromInt(v.w)) / @as(f32, @floatFromInt(v.h));
             } else 1.0;
-            l.pet_player.computeMats(model, aspect, l.pet_world, l.pet_mvp, l.pet_nrm);
+            p.player.computeMats(model, aspect, p.world, p.mvp, p.nrm);
         }
 
         fn petFinishUpload(self: *Self, l: *Layer) void {
-            var model = pet_mod.decodeBlob(self.gpa, l.pet_blob.items[0..l.pet_blob_total]) catch {
-                l.pet_blob.clearRetainingCapacity();
-                l.pet_blob_total = 0;
+            const p = self.ensurePet(l) orelse return;
+            var model = pet_mod.decodeBlob(self.gpa, p.blob.items[0..p.blob_total]) catch {
+                p.blob.clearRetainingCapacity();
+                p.blob_total = 0;
                 return;
             };
-            if (l.pet_model) |*old| old.deinit(self.gpa);
+            if (p.model) |*old| old.deinit(self.gpa);
             // Per-anim envelopes for clip-free framing are derived locally
             // from the geometry/anims (not carried on the wire), so the
             // blob format stays v1.
             model.computeFitBounds(self.gpa);
-            l.pet_model = model;
-            l.pet_blob.clearRetainingCapacity();
-            l.pet_blob_total = 0;
+            p.model = model;
+            p.blob.clearRetainingCapacity();
+            p.blob_total = 0;
 
-            if (l.pet_world.len > 0) self.gpa.free(l.pet_world);
-            if (l.pet_mvp.len > 0) self.gpa.free(l.pet_mvp);
-            if (l.pet_nrm.len > 0) self.gpa.free(l.pet_nrm);
-            l.pet_world = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
-            l.pet_mvp = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
-            l.pet_nrm = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
+            if (p.world.len > 0) self.gpa.free(p.world);
+            if (p.mvp.len > 0) self.gpa.free(p.mvp);
+            if (p.nrm.len > 0) self.gpa.free(p.nrm);
+            p.world = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
+            p.mvp = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
+            p.nrm = self.gpa.alloc(pet_mod.Mat4, model.bones.len) catch &.{};
 
-            const keep = l.pet_player;
-            l.pet_player = .{
+            const keep = p.player;
+            p.player = .{
                 .yaw_deg = keep.yaw_deg,
                 .pitch_deg = keep.pitch_deg,
                 .spin = keep.spin,
@@ -489,29 +520,29 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 .zoom = keep.zoom,
                 .accent_rgb = keep.accent_rgb,
             };
-            if (l.pet_pending_anim) |pending| {
+            if (p.pending_anim) |pending| {
                 defer {
                     self.gpa.free(pending);
-                    l.pet_pending_anim = null;
+                    p.pending_anim = null;
                 }
                 if (pending.len == 0) {
                     // Explicit rest request from the mesh op.
-                    l.pet_player.selectInitialAnim(&model, null);
+                    p.player.selectInitialAnim(&model, null);
                 } else if (model.findAnim(pending)) |ai| {
-                    l.pet_player.selectInitialAnim(&model, ai);
+                    p.player.selectInitialAnim(&model, ai);
                 } else if (model.findAnim("idle")) |ai| {
-                    l.pet_player.selectInitialAnim(&model, ai);
+                    p.player.selectInitialAnim(&model, ai);
                 } else {
-                    l.pet_player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
+                    p.player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
                 }
             } else if (model.findAnim("idle")) |ai| {
-                l.pet_player.selectInitialAnim(&model, ai);
+                p.player.selectInitialAnim(&model, ai);
             } else {
-                l.pet_player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
+                p.player.selectInitialAnim(&model, if (model.anims.len > 0) 0 else null);
             }
-            l.pet_generation = self.next_pet_generation;
+            p.generation = self.next_pet_generation;
             self.next_pet_generation += 1;
-            l.pet_gpu_dirty = true;
+            p.gpu_dirty = true;
             l.bitmap_dirty = true;
             self.dirty = true;
             self.petEnsureMats(l);
@@ -548,12 +579,14 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                         act.* = false;
                     }
                 }
-                if (l.pet_model) |*model| {
-                    if (l.pet_player.active(model)) {
-                        l.pet_player.step(model, dt_ms / 1000.0);
-                        self.petEnsureMats(l);
-                        l.bitmap_dirty = true;
-                        l.pet_gpu_dirty = true;
+                if (l.pet) |p| {
+                    if (p.model) |*model| {
+                        if (p.player.active(model)) {
+                            p.player.step(model, dt_ms / 1000.0);
+                            self.petEnsureMats(l);
+                            l.bitmap_dirty = true;
+                            p.gpu_dirty = true;
+                        }
                     }
                 }
                 if (l.exiting and l.motion.settled()) {
@@ -654,6 +687,7 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 }
                 if (!has_id or tot == 0 or tot > 8 * 1024 * 1024 or data_b64.len == 0) return false;
                 const l = self.findLayer(id) orelse return false;
+                const p = self.ensurePet(l) orelse return false;
                 const max_dec = base64_mod.decodedLen(data_b64.len);
                 if (max_dec == 0 or max_dec > 256 * 1024) return false;
                 const scratch = self.gpa.alloc(u8, max_dec) catch return false;
@@ -661,14 +695,14 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 const n = base64_mod.decode(scratch, data_b64) catch return false;
                 if (of + n > tot) return false;
                 const need = of + n;
-                if (l.pet_blob.items.len < need) {
-                    const old_len = l.pet_blob.items.len;
-                    l.pet_blob.resize(self.gpa, need) catch return false;
-                    @memset(l.pet_blob.items[old_len..need], 0);
+                if (p.blob.items.len < need) {
+                    const old_len = p.blob.items.len;
+                    p.blob.resize(self.gpa, need) catch return false;
+                    @memset(p.blob.items[old_len..need], 0);
                 }
-                @memcpy(l.pet_blob.items[of..need], scratch[0..n]);
-                l.pet_blob_total = tot;
-                if (need >= tot and l.pet_blob.items.len >= tot) {
+                @memcpy(p.blob.items[of..need], scratch[0..n]);
+                p.blob_total = tot;
+                if (need >= tot and p.blob.items.len >= tot) {
                     self.petFinishUpload(l);
                 }
                 return true;
@@ -706,15 +740,16 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 }
                 if (!has_id) return false;
                 const l = self.findLayer(id) orelse return false;
-                if (yaw) |v| l.pet_player.yaw_deg = v;
-                if (pitch) |v| l.pet_player.pitch_deg = std.math.clamp(v, -85, 85);
-                if (zoom) |v| l.pet_player.zoom = std.math.clamp(v, 0.1, 8);
-                if (accent) |v| l.pet_player.accent_rgb = v & 0xFFFFFF;
-                if (spin) |v| l.pet_player.spin = v;
+                const p = self.ensurePet(l) orelse return false;
+                if (yaw) |v| p.player.yaw_deg = v;
+                if (pitch) |v| p.player.pitch_deg = std.math.clamp(v, -85, 85);
+                if (zoom) |v| p.player.zoom = std.math.clamp(v, 0.1, 8);
+                if (accent) |v| p.player.accent_rgb = v & 0xFFFFFF;
+                if (spin) |v| p.player.spin = v;
                 if (anim_name.len > 0) self.petSetAnim(l, anim_name);
                 self.petEnsureMats(l);
                 l.bitmap_dirty = true;
-                l.pet_gpu_dirty = true;
+                p.gpu_dirty = true;
                 self.dirty = true;
                 return true;
             }
@@ -1034,15 +1069,17 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 for (l.ops.items) |op| {
                     if (op == .mesh) {
                         const m = op.mesh;
-                        l.pet_view = .{ .x = m.x, .y = m.y, .w = m.w, .h = m.h };
-                        l.pet_player.yaw_deg = m.yaw_deg;
-                        l.pet_player.pitch_deg = std.math.clamp(m.pitch_deg, -85, 85);
-                        l.pet_player.zoom = std.math.clamp(m.zoom, 0.1, 8);
-                        l.pet_player.accent_rgb = m.accent_rgb & 0xFFFFFF;
+                        if (self.ensurePet(l)) |p| {
+                            p.view = .{ .x = m.x, .y = m.y, .w = m.w, .h = m.h };
+                            p.player.yaw_deg = m.yaw_deg;
+                            p.player.pitch_deg = std.math.clamp(m.pitch_deg, -85, 85);
+                            p.player.zoom = std.math.clamp(m.zoom, 0.1, 8);
+                            p.player.accent_rgb = m.accent_rgb & 0xFFFFFF;
+                        }
                         // Mesh ops always carry anim intent: "" = rest.
                         self.petSetAnim(l, m.anim_buf[0..m.anim_len]);
                         self.petEnsureMats(l);
-                        l.pet_gpu_dirty = true;
+                        if (l.pet) |p| p.gpu_dirty = true;
                     }
                 }
             }
@@ -1425,4 +1462,11 @@ test "indium protocol parses query, set with ops, and delete lifecycle" {
     try std.testing.expect(reg.findLayer(1) == null);
     try std.testing.expectEqual(@as(usize, 1), reg.finished_exits.items.len);
     try std.testing.expectEqual(@as(u16, 1), reg.finished_exits.items[0]);
+}
+
+test "ordinary layers stay small: pet state is lazy" {
+    // PetState is ~392B; embedding it would nearly double Layer.
+    // Guard the lazy design: ordinary layers pay one pointer.
+    try std.testing.expect(@sizeOf(Layer) < 512);
+    try std.testing.expect(@sizeOf(PetState) > @sizeOf(Layer) / 2);
 }

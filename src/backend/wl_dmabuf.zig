@@ -783,24 +783,26 @@ pub const SubsurfaceDmabuf = struct {
         {
             var best: ?*const indium_mod.Layer = null;
             for (layers) |*l| {
-                if (l.pet_model == null or l.pet_view == null) continue;
+                const p0 = l.pet orelse continue;
+                if (p0.model == null or p0.view == null) continue;
                 if (best == null or l.z >= best.?.z) best = l;
             }
             if (best) |l| {
-                const model = &(l.pet_model.?);
-                const view = l.pet_view.?;
+                const p = l.pet.?;
+                const model = &(p.model.?);
+                const view = p.view.?;
                 const bone_n = @min(model.bones.len, ipc.PET_MAX_BONES);
                 // GPU capability gate: > PET_MAX_MATS materials cannot
                 // go through the worker texture slots; leave the pet
                 // generation 0 (worker draws nothing) and let the CPU
                 // rasterizer draw the complete model.
-                if (bone_n > 0 and view.w > 0 and view.h > 0 and l.pet_mvp.len >= bone_n and l.pet_nrm.len >= bone_n and model.materials.len <= ipc.PET_MAX_MATS) {
-                    pet_generation = l.pet_generation;
+                if (bone_n > 0 and view.w > 0 and view.h > 0 and p.mvp.len >= bone_n and p.nrm.len >= bone_n and model.materials.len <= ipc.PET_MAX_MATS) {
+                    pet_generation = p.generation;
                     pet_vert_count = @intCast(model.verts.len);
                     pet_idx_count = @intCast(model.indices.len);
                     pet_part_count = @intCast(model.parts.len);
                     pet_bone_count = @intCast(bone_n);
-                    pet_accent = l.pet_player.accent_rgb;
+                    pet_accent = p.player.accent_rgb;
                     // Descriptor is filled from the model EVERY frame
                     // (cheap scalar copies); only geometry/texture
                     // BYTES are version-gated below. The worker must
@@ -891,8 +893,8 @@ pub const SubsurfaceDmabuf = struct {
 
                         const mats_dst: [*]f32 = @ptrCast(@alignCast(shm_slice.ptr + ipc.PET_MATS_OFFSET));
                         for (0..bone_n) |i| {
-                            @memcpy(mats_dst[i * 16 ..][0..16], &l.pet_mvp[i]);
-                            @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &l.pet_nrm[i]);
+                            @memcpy(mats_dst[i * 16 ..][0..16], &p.mvp[i]);
+                            @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &p.nrm[i]);
                         }
                     }
                 }

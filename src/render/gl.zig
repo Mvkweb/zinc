@@ -1397,20 +1397,22 @@ pub const Renderer = struct {
     ) void {
         var best: ?*const indium_mod.Layer = null;
         for (layers) |*l| {
-            if (l.pet_model == null or l.pet_view == null) continue;
+            const p0 = l.pet orelse continue;
+            if (p0.model == null or p0.view == null) continue;
             if (best == null or l.z >= best.?.z) best = l;
         }
         const l = best orelse return;
-        const model = &(l.pet_model.?);
-        if (l.pet_mvp.len != model.bones.len or l.pet_nrm.len != model.bones.len) return;
-        const view = l.pet_view.?;
+        const p = l.pet.?;
+        const model = &(p.model.?);
+        if (p.mvp.len != model.bones.len or p.nrm.len != model.bones.len) return;
+        const view = p.view.?;
         if (view.w <= 0 or view.h <= 0) return;
 
         // GPU capability gate: the EGL pet pass supports <= 4 materials
         // (fixed texture slots). Above that, skip GPU drawing entirely
         // and let the CPU rasterizer draw the complete model.
         if (model.materials.len > 4) return;
-        const version: u64 = l.pet_generation;
+        const version: u64 = p.generation;
         if (self.petVersion() != version) {
             const nmat = @min(model.materials.len, 4);
             var texes: [4]PetTexUpload = undefined;
@@ -1455,7 +1457,7 @@ pub const Renderer = struct {
         // the viewport and let the scissor clip (never shrink the
         // viewport to the visible part, which would rescale the pet).
         const opacity: f32 = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0);
-        self.drawPet(l.pet_mvp, l.pet_nrm, l.pet_player.accent_rgb, opacity, rx, ry, view.w, view.h, vx0, vy0, vx1 - vx0, vy1 - vy0, win_w, win_h);
+        self.drawPet(p.mvp, p.nrm, p.player.accent_rgb, opacity, rx, ry, view.w, view.h, vx0, vy0, vx1 - vx0, vy1 - vy0, win_w, win_h);
     }
 
     pub fn renderLayers(
