@@ -871,9 +871,14 @@ pub const SubsurfaceDmabuf = struct {
                                     if (m.tex_w == 0 or m.rgba.len == 0) continue;
                                     const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
                                     if (bytes > tex_region.len - tex_off) continue;
-                                    const flipped = gl_mod.flipRgbaRows(gpa, m.rgba, m.tex_w, m.tex_h) catch continue;
-                                    defer gpa.free(flipped);
-                                    @memcpy(tex_region[tex_off..][0..bytes], flipped[0..bytes]);
+                                    if (m.rgba.len < bytes) continue;
+                                    // Direct reversed-row copy into SHM (no
+                                    // temporary flipped allocation).
+                                    const stride = @as(usize, m.tex_w) * 4;
+                                    for (0..@as(usize, @intCast(m.tex_h))) |row| {
+                                        const src_row = @as(usize, @intCast(m.tex_h - 1 - @as(u32, @intCast(row))));
+                                        @memcpy(tex_region[tex_off + row * stride ..][0..stride], m.rgba[src_row * stride ..][0..stride]);
+                                    }
                                     pet_tex_w[mi] = m.tex_w;
                                     pet_tex_h[mi] = m.tex_h;
                                     pet_tex_off[mi] = @intCast(tex_off);
