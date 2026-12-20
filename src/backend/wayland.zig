@@ -519,6 +519,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         trail_ms: u16 = cfg.cursor_trail_ms,
         smooth_scroll: bool = cfg.smooth_scroll,
         smooth_scroll_ms: u16 = cfg.smooth_scroll_ms,
+        /// Selection-drag edge autoscroll (selection-autoscroll, default on).
+        selection_autoscroll: bool = cfg.selection_autoscroll,
         /// Scrollback rows per wheel notch (runtime scroll-step orelse
         /// comptime default; touchpads scale proportionally off it).
         wheel_step: u32 = cfg.scroll_step,
@@ -715,10 +717,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
         egl_sub: wl_egl_mod.SubsurfaceGl = .{},
         /// Directory inherited from the last active zinc window or set via --cwd.
         startup_cwd: ?[]const u8 = null,
-        /// Explicit `-c FILE` config target (null = XDG default).
-        config_path: ?[]const u8 = null,
-        /// Ordered `-o key=value` overrides, re-applied after every reload.
-        overrides: []const []const u8 = &.{},
         /// `zinc command [ARGS...]`: argv for the first tab.
         command: []const [:0]const u8 = &.{},
         /// `-H/--hold`: keep the window after the last child exits.
@@ -733,6 +731,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         window_mode: cli_mod.WindowMode = .auto,
         /// `-w/--window-size-pixels`: initial size in pixels.
         window_size_pixels: ?cli_mod.PixelSize = null,
+        /// `-W/--window-size-chars`: initial size in character cells.
+        window_size_chars: ?cli_mod.PixelSize = null,
         shared_cwd: [4096:0]u8 = undefined,
         repeat_rate: i32 = 0,
         repeat_delay: i32 = 0,
@@ -933,7 +933,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // would move the struct and strand every registration.
             const self = try gpa.create(Self);
 
-            var runtime_cfg = config_loader.load(gpa, opts.config_path, opts.overrides);
+            var runtime_cfg = config_loader.loadOrCreate(gpa);
             errdefer runtime_cfg.deinit(gpa);
 
             const font_size_pt = runtime_cfg.font_size orelse cfg.font_default_size;
@@ -977,8 +977,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.* = Self{
                 .gpa = gpa,
                 .io = io,
-                .config_path = opts.config_path,
-                .overrides = opts.overrides,
                 .command = opts.command,
                 .hold = opts.hold,
                 .term = opts.term,
@@ -986,6 +984,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .app_id = opts.app_id,
                 .window_mode = opts.window_mode,
                 .window_size_pixels = opts.window_size_pixels,
+                .window_size_chars = opts.window_size_chars,
                 .ctx = &first_surf.ctx,
                 .ft_face = ft_face,
                 .atlas = atlas,
@@ -1021,14 +1020,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .trail_ms = runtime_cfg.cursor_trail_ms orelse cfg.cursor_trail_ms,
                 .smooth_scroll = runtime_cfg.smooth_scroll orelse cfg.smooth_scroll,
                 .smooth_scroll_ms = runtime_cfg.smooth_scroll_ms orelse cfg.smooth_scroll_ms,
+                .selection_autoscroll = runtime_cfg.selection_autoscroll orelse cfg.selection_autoscroll,
                 .wheel_step = runtime_cfg.scroll_step orelse cfg.scroll_step,
                 .dir_cd_mod = runtime_cfg.dir_cd_mod orelse cfg.dir_cd_mod,
                 .dir_open_mod = runtime_cfg.dir_open_mod orelse cfg.dir_open_mod,
             };
             self.ctx.blink_enabled = self.cursor_blink;
             self.ctx.base_cursor_style = self.cursor_style;
-            const init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
-            const init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
+            var init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
+            var init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
+            if (opts.window_size_chars) |cs| {
+                init_cols = @max(15, cs.w);
+                init_rows = @max(3, cs.h);
+            }
             if (init_cols != self.ctx.grid.cols or init_rows != self.ctx.grid.rows) {
                 self.ctx.resize(init_cols, init_rows);
             }
@@ -1484,6 +1488,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const login_sh = self.runtime_cfg.login_shell orelse cfg.login_shell;
             const child = if (opts.command.len > 0)
                 pty_mod.spawnCommand(
+                    gpa,
                     self.ctx.grid.cols,
                     self.ctx.grid.rows,
                     pty_px.w,
@@ -2586,18 +2591,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             });
         }
 
-        /// Target of config writes/menu edits: `-c FILE` when given, else the
-        /// XDG `config` file.
-        fn configFilePath(self: *Self, buf: *[512:0]u8) ?[:0]const u8 {
-            if (self.config_path) |p| {
-                if (p.len == 0 or p.len >= buf.len) return null;
-                return std.mem.printSentinel(buf, "{s}", .{p}, 0) catch null;
-            }
-            var dir_buf: [512:0]u8 = undefined;
-            const dir = config_loader.resolveDir(&dir_buf) orelse return null;
-            return std.mem.printSentinel(buf, "{s}/config", .{dir}, 0) catch null;
-        }
-
         fn handleMenuAction(self: *Self, act: menu_mod.MenuAction) void {
             switch (act) {
                 .none => {},
@@ -2616,35 +2609,30 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         self.ctx.setBaseCursor(self.menu.snap.cursor_color);
                         self.ctx.grid.markAllDirty();
                     }
-                    if (self.config_path) |p| {
-                        config_writer.applyEditsFile(self.gpa, p, &.{.{ .key = cw.key, .value = cw.value() }}) catch {};
-                    } else {
-                        config_writer.applyEdits(self.gpa, &.{.{ .key = cw.key, .value = cw.value() }}) catch {};
-                    }
+                    config_writer.applyEdits(self.gpa, &.{.{ .key = cw.key, .value = cw.value() }}) catch {};
                     if (self.config_fd < 0) self.reloadConfig();
                     self.needs_render = true;
                     self.refreshCursor();
                 },
                 .restore_defaults => {
-                    if (self.config_path) |p| {
-                        config_writer.restoreDefaultsFile(p) catch {};
-                    } else {
-                        config_writer.restoreDefaults() catch {};
-                    }
+                    config_writer.restoreDefaults() catch {};
                     self.ctx.setTheme(.default);
                     if (self.config_fd < 0) self.reloadConfig();
                     self.needs_render = true;
                     self.refreshCursor();
                 },
                 .open_config_file => {
-                    var file_buf: [512:0]u8 = undefined;
-                    if (self.configFilePath(&file_buf)) |cfg_path| {
-                        self.menu.closeMenu(self.gpa);
-                        self.ctx.grid.markAllDirty();
-                        self.needs_render = true;
-                        self.refreshCursor();
-                        self.openFile(cfg_path, 1, 1);
-                        return;
+                    var dir_buf: [512:0]u8 = undefined;
+                    if (config_loader.resolveDir(&dir_buf)) |dir_path| {
+                        var file_buf: [512:0]u8 = undefined;
+                        if (std.mem.printSentinel(&file_buf, "{s}/config", .{dir_path}, 0) catch null) |cfg_path| {
+                            self.menu.closeMenu(self.gpa);
+                            self.ctx.grid.markAllDirty();
+                            self.needs_render = true;
+                            self.refreshCursor();
+                            self.openFile(cfg_path, 1, 1);
+                            return;
+                        }
                     }
                     self.needs_render = true;
                 },
@@ -2910,6 +2898,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// reap the child and leave the tab (and its scrollback) on screen.
         fn detachPty(self: *Self, s: *Surface) void {
             if (s.pty_fd >= 0) {
+                // Drain output the child printed before exiting so fast
+                // commands (zinc -H -e echo hi) keep their final lines.
+                // The master fd is nonblocking; stop at EAGAIN/EOF/EIO.
+                var drain_buf: [16384]u8 = undefined;
+                var drains: usize = 0;
+                while (drains < 64) : (drains += 1) {
+                    var rrc = linux.read(s.pty_fd, &drain_buf, drain_buf.len);
+                    while (linux.errno(rrc) == .INTR) rrc = linux.read(s.pty_fd, &drain_buf, drain_buf.len);
+                    if (linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+                    // No short-read break: PTY masters return short chunks
+                    // (tty buffer sized) while more output is still queued.
+                    s.ctx.parse(drain_buf[0..rrc]);
+                }
                 _ = linux.close(s.pty_fd);
                 s.pty_fd = -1;
             }
@@ -4523,13 +4524,12 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// Start watching the config directory. Soft-fails to no watcher.
         fn watchConfig(self: *Self) void {
             var dir_buf: [512:0]u8 = undefined;
-            var file_buf: [512:0]u8 = undefined;
-            const target = config_loader.resolveTarget(&dir_buf, &file_buf, self.config_path) orelse return;
+            const dir = config_loader.resolveDir(&dir_buf) orelse return;
             const flags: u32 = @bitCast(linux.O{ .CLOEXEC = true, .NONBLOCK = true });
             const fd = linux.inotify_init1(flags);
             if (linux.errno(fd) != .SUCCESS) return;
             const mask = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE;
-            const wd = linux.inotify_add_watch(@intCast(fd), target.dir.ptr, mask);
+            const wd = linux.inotify_add_watch(@intCast(fd), dir.ptr, mask);
             if (linux.errno(wd) != .SUCCESS) {
                 _ = linux.close(@intCast(fd));
                 return;
@@ -4537,12 +4537,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.config_fd = @intCast(fd);
         }
 
-        /// Drain inotify events and re-read the config when the target file
-        /// changes (ignores transient `.tmp` / `config.new` events).
+        /// Drain inotify events and re-read the config when `config` itself
+        /// changes (ignores transient `config.tmp` / `config.new` events).
         fn drainConfigEvents(self: *Self) void {
-            var dir_buf: [512:0]u8 = undefined;
-            var file_buf: [512:0]u8 = undefined;
-            const target = config_loader.resolveTarget(&dir_buf, &file_buf, self.config_path);
             var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
             var should_reload = false;
             while (true) {
@@ -4554,7 +4551,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[off]));
                     off += @sizeOf(linux.inotify_event) + ev.len;
                     if (ev.getName()) |name| {
-                        if (target != null and std.mem.eql(u8, name, target.?.name)) should_reload = true;
+                        if (std.mem.eql(u8, name, "config")) should_reload = true;
                     } else {
                         should_reload = true;
                     }
@@ -4598,7 +4595,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// Re-read the config file and apply settings that need no shell,
         /// font-face or surface recreation. Font size/padding reuse setFontSize.
         fn reloadConfig(self: *Self) void {
-            const next = config_loader.load(self.gpa, self.config_path, self.overrides);
+            const next = config_loader.loadOrCreate(self.gpa);
             var old = self.runtime_cfg;
             const geo_changed = old.font_size != next.font_size or
                 old.pad_x != next.pad_x or old.pad_y != next.pad_y or
@@ -4630,6 +4627,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.trail_ms = self.runtime_cfg.cursor_trail_ms orelse cfg.cursor_trail_ms;
             self.smooth_scroll = self.runtime_cfg.smooth_scroll orelse cfg.smooth_scroll;
             self.smooth_scroll_ms = self.runtime_cfg.smooth_scroll_ms orelse cfg.smooth_scroll_ms;
+            self.selection_autoscroll = self.runtime_cfg.selection_autoscroll orelse cfg.selection_autoscroll;
             self.wheel_step = self.runtime_cfg.scroll_step orelse cfg.scroll_step;
             self.dir_cd_mod = self.runtime_cfg.dir_cd_mod orelse cfg.dir_cd_mod;
             self.dir_open_mod = self.runtime_cfg.dir_open_mod orelse cfg.dir_open_mod;
@@ -5541,6 +5539,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// serve. The top chrome (header/tab strip) never counts:
         /// motion there belongs to the chrome, not the grid.
         fn selEdgeAt(self: *Self) ?selection_mod.EdgeScroll {
+            if (!self.selection_autoscroll) return null;
             if (!self.sel_drag or !self.sel.active or !self.sel.drag_moved) return null;
             if (self.ctx.alt_active or self.ctx.mouse_mode != .off or self.copy_active or self.find_active) return null;
             if (cfg.indium and self.menu.open) return null;

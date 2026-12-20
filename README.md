@@ -232,15 +232,10 @@ Common options:
 
 | Option | Meaning |
 | --- | --- |
-| `-c, --config=PATH` | Load a specific config file instead of `~/.config/zinc/config`. |
-| `-C, --check-config` | Validate the config file and `-o` overrides, then exit. |
-| `-o, --override=KEY=VALUE` | Override one config key for this run only. Repeatable; later values win. |
-| `-f, --font=FONT[:size=N]` | Set the font family and optional point size. |
 | `-t, --term=TERM` | Set the `TERM` environment value. |
 | `-T, --title=TITLE` | Set the initial window title. |
-| `-a, --app-id=ID` | Set the Wayland application ID. |
+| `-a, --app-id=ID` / `--class=ID` | Set the Wayland application ID. |
 | `-m, --maximized` / `-F, --fullscreen` | Start maximized or fullscreen. |
-| `-L, --login-shell` | Start the shell as a login shell. |
 | `-D, --working-directory=DIR` | Start in `DIR` (`--cwd` is an alias). |
 | `-e COMMAND [ARGS...]` | Run a command; everything after `-e` becomes its arguments. |
 | `-W, --window-size-chars=WxH` | Initial size in character cells. |
@@ -248,7 +243,7 @@ Common options:
 | `-H, --hold` | Keep the window open after the child exits. |
 | `-v, --version` / `-h, --help` | Print version or usage and exit. |
 
-`-o` accepts any key from the config file. Overrides are applied after the file, are never written back, and are re-applied after a live reload. Zinc rejects an unknown key or invalid value before the window opens.
+A command is exec'd directly (no shell), so `zinc -e micro file.txt` works from file managers via the `X-TerminalArg*` keys in zinc's `.desktop` file (xdg-terminal-exec). Unsupported foot flags fail loudly instead of being ignored.
 
 To compile-check without installing or running anything:
 

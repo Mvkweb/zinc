@@ -1,6 +1,7 @@
-//! Zero-dependency command-line parser.
-//! Options that map to config keys are kept as ordered `key=value` overrides,
-//! so the config file, `-o`, and dedicated flags share one precedence path.
+//! Command-line parser (foot-style subset zinc actually supports).
+//! A command to run instead of a shell can follow `-e`, follow `--`, or be
+//! the first bare argument (foot form: `zinc --cwd /path -- micro file`).
+//! Everything after the command starts is the command's, verbatim.
 
 const std = @import("std");
 
@@ -8,7 +9,6 @@ pub const Mode = enum {
     run,
     help,
     version,
-    check_config,
     smoke,
     wayland_probe,
     bench,
@@ -17,21 +17,17 @@ pub const Mode = enum {
 /// Startup window state from `-m` / `-F`.
 pub const WindowMode = enum { auto, maximized, fullscreen };
 
-pub const PixelSize = struct { w: u16, h: u16 };
+pub const Size = struct { w: u16, h: u16 };
+/// Backwards-compatible alias used by the Wayland backend.
+pub const PixelSize = Size;
 
 pub const Options = struct {
     mode: Mode = .run,
     /// Argument for --bench.
     bench_path: ?[]const u8 = null,
-    /// Explicit config file passed with -c/--config.
-    config_path: ?[]const u8 = null,
-    /// Ordered config edits. Applied after the config file, last wins.
-    overrides: []const []const u8 = &.{},
-    /// User-facing warnings collected while translating options.
-    warnings: []const []const u8 = &.{},
-    /// -D/--working-directory.
+    /// -D/--working-directory (alias --cwd): directory to start in.
     cwd: ?[]const u8 = null,
-    /// Command and arguments to run instead of the shell.
+    /// Command and arguments to run instead of the shell (owned copies).
     command: []const [:0]const u8 = &.{},
     /// -H/--hold: keep the last tab open after its child exits.
     hold: bool = false,
@@ -43,8 +39,10 @@ pub const Options = struct {
     app_id: ?[]const u8 = null,
     /// -m/-F: startup maximized/fullscreen (last flag wins).
     window_mode: WindowMode = .auto,
+    /// -W/--window-size-chars: initial size in character cells.
+    window_size_chars: ?Size = null,
     /// -w/--window-size-pixels: initial size in pixels.
-    window_size_pixels: ?PixelSize = null,
+    window_size_pixels: ?Size = null,
 };
 
 pub const ParseFailure = struct {
@@ -56,18 +54,13 @@ pub const usage =
     \\       zinc [OPTIONS...] command [ARGS...]
     \\
     \\Options:
-    \\  -c, --config=PATH                     load configuration from PATH
-    \\  -C, --check-config                    validate configuration and exit
-    \\  -o, --override=key=value              override a config setting (repeatable)
-    \\  -f, --font=FONT                       font family, optional :size=N
+    \\  -D, --working-directory=DIR           directory to start in
+    \\      --cwd=DIR                         alias for --working-directory
     \\  -t, --term=TERM                       value for the TERM environment variable
     \\  -T, --title=TITLE                     initial window title
     \\  -a, --app-id=ID                       window application ID
     \\  -m, --maximized                       start maximized
     \\  -F, --fullscreen                      start fullscreen
-    \\  -L, --login-shell                     start the shell as a login shell
-    \\  -D, --working-directory=DIR           directory to start in
-    \\      --cwd=DIR                         alias for --working-directory
     \\  -W, --window-size-chars=WIDTHxHEIGHT  initial size in character cells
     \\  -w, --window-size-pixels=WIDTHxHEIGHT initial size in pixels
     \\  -H, --hold                            stay open after the child exits
@@ -75,42 +68,17 @@ pub const usage =
     \\  -v, --version                         show version and exit
     \\  -h, --help                            show this help and exit
     \\
+    \\With no command, zinc opens a window running your shell. A command may
+    \\also follow --, or be given directly as the first bare argument.
+    \\
 ;
 
-const OverrideList = std.ArrayList([]const u8);
-
 fn failf(gpa: std.mem.Allocator, fail: *ParseFailure, comptime fmt: []const u8, args: anytype) anyerror {
-    fail.message = std.fmt.allocPrint(gpa, fmt, args) catch return error.OutOfMemory;
+    fail.message = gpa.print(fmt, args) catch return error.OutOfMemory;
     return error.InvalidArguments;
 }
 
-fn addOverride(gpa: std.mem.Allocator, list: *OverrideList, key: []const u8, value: []const u8) !void {
-    const text = try std.fmt.allocPrint(gpa, "{s}={s}", .{ key, value });
-    try list.append(gpa, text);
-}
-
-fn addOverrideFmt(gpa: std.mem.Allocator, list: *OverrideList, key: []const u8, comptime fmt: []const u8, args: anytype) !void {
-    const value = try std.fmt.allocPrint(gpa, fmt, args);
-    defer gpa.free(value);
-    try addOverride(gpa, list, key, value);
-}
-
-fn deinitOverrides(gpa: std.mem.Allocator, list: *OverrideList) void {
-    for (list.items) |entry| gpa.free(entry);
-    list.deinit(gpa);
-}
-
-fn deinitWarnings(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8)) void {
-    for (list.items) |entry| gpa.free(entry);
-    list.deinit(gpa);
-}
-
-fn addWarning(gpa: std.mem.Allocator, list: *std.ArrayList([]const u8), comptime fmt: []const u8, args: anytype) !void {
-    const text = try std.fmt.allocPrint(gpa, fmt, args);
-    try list.append(gpa, text);
-}
-
-fn parseSize(raw: []const u8, fail: *ParseFailure, gpa: std.mem.Allocator, opt: []const u8) !PixelSize {
+fn parseSize(raw: []const u8, fail: *ParseFailure, gpa: std.mem.Allocator, opt: []const u8) !Size {
     const sep = std.mem.indexOfScalar(u8, raw, 'x') orelse std.mem.indexOfScalar(u8, raw, 'X');
     const idx = sep orelse return failf(gpa, fail, "{s}: expected WIDTHxHEIGHT, got '{s}'", .{ opt, raw });
     const w_s = std.mem.trim(u8, raw[0..idx], " \t");
@@ -119,49 +87,6 @@ fn parseSize(raw: []const u8, fail: *ParseFailure, gpa: std.mem.Allocator, opt: 
     const h = std.fmt.parseInt(u16, h_s, 10) catch return failf(gpa, fail, "{s}: invalid height in '{s}'", .{ opt, raw });
     if (w == 0 or h == 0) return failf(gpa, fail, "{s}: width and height must be positive", .{opt});
     return .{ .w = w, .h = h };
-}
-
-fn applyFont(
-    gpa: std.mem.Allocator,
-    overrides: *OverrideList,
-    warnings: *std.ArrayList([]const u8),
-    spec_raw: []const u8,
-    fail: *ParseFailure,
-) !void {
-    var spec = std.mem.trim(u8, spec_raw, " \t\r\n");
-    if (spec.len == 0) return failf(gpa, fail, "--font: empty font specification", .{});
-    if (std.mem.indexOfScalar(u8, spec, ',')) |comma| {
-        try addWarning(gpa, warnings, "-f: fontconfig fallback lists are not supported, using '{s}'", .{std.mem.trim(u8, spec[0..comma], " \t")});
-        spec = spec[0..comma];
-    }
-
-    var family = spec;
-    var mods: []const u8 = "";
-    if (std.mem.indexOfScalar(u8, spec, ':')) |colon| {
-        family = spec[0..colon];
-        mods = spec[colon + 1 ..];
-    }
-    family = std.mem.trim(u8, family, " \t\r\n\"'");
-    if (family.len == 0) return failf(gpa, fail, "--font: empty font family", .{});
-    try addOverride(gpa, overrides, "font-family", family);
-
-    var it = std.mem.splitScalar(u8, mods, ':');
-    while (it.next()) |mod| {
-        const m = std.mem.trim(u8, mod, " \t");
-        if (m.len == 0) continue;
-        if (std.mem.startsWith(u8, m, "size=")) {
-            const px = std.fmt.parseFloat(f32, m[5..]) catch return failf(gpa, fail, "--font: invalid size '{s}'", .{m[5..]});
-            if (px < 1.0) return failf(gpa, fail, "--font: size must be at least 1", .{});
-            try addOverrideFmt(gpa, overrides, "font-size", "{d}", .{px});
-        } else if (std.mem.startsWith(u8, m, "pixelsize=")) {
-            const px = std.fmt.parseFloat(f32, m[10..]) catch return failf(gpa, fail, "--font: invalid pixel size '{s}'", .{m[10..]});
-            if (px < 1.0) return failf(gpa, fail, "--font: pixel size must be at least 1", .{});
-            const pt = px * 72.0 / 96.0;
-            try addOverrideFmt(gpa, overrides, "font-size", "{d}", .{pt});
-        } else {
-            try addWarning(gpa, warnings, "-f: ignoring unsupported font attribute '{s}'", .{m});
-        }
-    }
 }
 
 /// Long option value: `--name=value` or the next argv entry.
@@ -212,13 +137,9 @@ fn collectCommand(gpa: std.mem.Allocator, args: []const []const u8) ![]const [:0
 
 pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailure) !Options {
     var opts = Options{};
-    var overrides = OverrideList.empty;
-    errdefer deinitOverrides(gpa, &overrides);
-    var warnings = std.ArrayList([]const u8).empty;
-    errdefer deinitWarnings(gpa, &warnings);
     errdefer {
         for (opts.command) |arg| gpa.free(arg);
-        gpa.free(opts.command);
+        if (opts.command.len > 0) gpa.free(opts.command);
     }
 
     var i: usize = 1;
@@ -229,7 +150,8 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailu
             break;
         }
         if (std.mem.eql(u8, arg, "--")) {
-            if (i + 1 < args.len) opts.command = try collectCommand(gpa, args[i + 1 ..]);
+            if (i + 1 >= args.len) return failf(gpa, fail, "--: missing command", .{});
+            opts.command = try collectCommand(gpa, args[i + 1 ..]);
             break;
         }
 
@@ -243,8 +165,6 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailu
                 opts.mode = .help;
             } else if (std.mem.eql(u8, name, "version")) {
                 opts.mode = .version;
-            } else if (std.mem.eql(u8, name, "check-config")) {
-                opts.mode = .check_config;
             } else if (std.mem.eql(u8, name, "smoke")) {
                 opts.mode = .smoke;
             } else if (std.mem.eql(u8, name, "wayland-probe")) {
@@ -252,45 +172,34 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailu
             } else if (std.mem.eql(u8, name, "bench")) {
                 opts.mode = .bench;
                 opts.bench_path = try longValue(args, &i, inline_value, "--bench", gpa, fail);
-            } else if (std.mem.eql(u8, name, "config")) {
-                opts.config_path = try longValue(args, &i, inline_value, "--config", gpa, fail);
-            } else if (std.mem.eql(u8, name, "override")) {
-                const v = try longValue(args, &i, inline_value, "--override", gpa, fail);
-                if (std.mem.indexOfScalar(u8, v, '=') == null) {
-                    return failf(gpa, fail, "--override: expected key=value, got '{s}'", .{v});
-                }
-                try overrides.append(gpa, try gpa.dupe(u8, v));
-            } else if (std.mem.eql(u8, name, "font")) {
-                const v = try longValue(args, &i, inline_value, "--font", gpa, fail);
-                try applyFont(gpa, &overrides, &warnings, v, fail);
             } else if (std.mem.eql(u8, name, "term")) {
                 opts.term = try longValue(args, &i, inline_value, "--term", gpa, fail);
             } else if (std.mem.eql(u8, name, "title")) {
                 opts.title = try longValue(args, &i, inline_value, "--title", gpa, fail);
-            } else if (std.mem.eql(u8, name, "app-id")) {
+            } else if (std.mem.eql(u8, name, "app-id") or std.mem.eql(u8, name, "class")) {
                 opts.app_id = try longValue(args, &i, inline_value, "--app-id", gpa, fail);
             } else if (std.mem.eql(u8, name, "maximized")) {
                 opts.window_mode = .maximized;
             } else if (std.mem.eql(u8, name, "fullscreen")) {
                 opts.window_mode = .fullscreen;
-            } else if (std.mem.eql(u8, name, "login-shell")) {
-                try addOverride(gpa, &overrides, "login-shell", "true");
             } else if (std.mem.eql(u8, name, "working-directory") or std.mem.eql(u8, name, "cwd")) {
                 opts.cwd = try longValue(args, &i, inline_value, "--working-directory", gpa, fail);
             } else if (std.mem.eql(u8, name, "window-size-chars")) {
                 const v = try longValue(args, &i, inline_value, "--window-size-chars", gpa, fail);
-                const size = try parseSize(v, fail, gpa, "--window-size-chars");
-                try addOverrideFmt(gpa, &overrides, "window-width", "{d}", .{size.w});
-                try addOverrideFmt(gpa, &overrides, "window-height", "{d}", .{size.h});
+                opts.window_size_chars = try parseSize(v, fail, gpa, "--window-size-chars");
+                opts.window_size_pixels = null;
             } else if (std.mem.eql(u8, name, "window-size-pixels")) {
                 const v = try longValue(args, &i, inline_value, "--window-size-pixels", gpa, fail);
                 opts.window_size_pixels = try parseSize(v, fail, gpa, "--window-size-pixels");
+                opts.window_size_chars = null;
             } else if (std.mem.eql(u8, name, "hold")) {
                 opts.hold = true;
             } else if (std.mem.eql(u8, name, "server") or std.mem.eql(u8, name, "pty") or
                 std.mem.eql(u8, name, "toplevel-tag") or std.mem.eql(u8, name, "print-pid") or
                 std.mem.eql(u8, name, "log-level") or std.mem.eql(u8, name, "log-colorize") or
-                std.mem.eql(u8, name, "log-no-syslog"))
+                std.mem.eql(u8, name, "log-no-syslog") or std.mem.eql(u8, name, "config") or
+                std.mem.eql(u8, name, "check-config") or std.mem.eql(u8, name, "override") or
+                std.mem.eql(u8, name, "font") or std.mem.eql(u8, name, "login-shell"))
             {
                 return failf(gpa, fail, "--{s}: not supported by zinc", .{name});
             } else {
@@ -306,33 +215,18 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailu
             switch (ch) {
                 'h' => opts.mode = .help,
                 'v' => opts.mode = .version,
-                'C' => opts.mode = .check_config,
                 'm' => opts.window_mode = .maximized,
                 'F' => opts.window_mode = .fullscreen,
-                'L' => try addOverride(gpa, &overrides, "login-shell", "true"),
                 'H' => opts.hold = true,
                 // `-e` ends option parsing: everything after it is the
                 // command, even when it starts with `-` (xterm/foot style).
+                // Attached forms (-ebtop, -mebtop) are an error, matching
+                // foot (invalid option) and xterm (standalone token).
                 'e' => {
-                    if (i + 1 < args.len) opts.command = try collectCommand(gpa, args[i + 1 ..]);
+                    if (arg[p + 1 ..].len > 0) return failf(gpa, fail, "'-e' does not take an attached value", .{});
+                    if (i + 1 >= args.len) return failf(gpa, fail, "-e: missing command", .{});
+                    opts.command = try collectCommand(gpa, args[i + 1 ..]);
                     break :args_loop;
-                },
-                'c' => {
-                    opts.config_path = try shortValue(args, &i, arg[p + 1 ..], "-c", gpa, fail);
-                    break;
-                },
-                'o' => {
-                    const v = try shortValue(args, &i, arg[p + 1 ..], "-o", gpa, fail);
-                    if (std.mem.indexOfScalar(u8, v, '=') == null) {
-                        return failf(gpa, fail, "-o: expected key=value, got '{s}'", .{v});
-                    }
-                    try overrides.append(gpa, try gpa.dupe(u8, v));
-                    break;
-                },
-                'f' => {
-                    const v = try shortValue(args, &i, arg[p + 1 ..], "-f", gpa, fail);
-                    try applyFont(gpa, &overrides, &warnings, v, fail);
-                    break;
                 },
                 't' => {
                     opts.term = try shortValue(args, &i, arg[p + 1 ..], "-t", gpa, fail);
@@ -352,14 +246,14 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailu
                 },
                 'W' => {
                     const v = try shortValue(args, &i, arg[p + 1 ..], "-W", gpa, fail);
-                    const size = try parseSize(v, fail, gpa, "-W");
-                    try addOverrideFmt(gpa, &overrides, "window-width", "{d}", .{size.w});
-                    try addOverrideFmt(gpa, &overrides, "window-height", "{d}", .{size.h});
+                    opts.window_size_chars = try parseSize(v, fail, gpa, "-W");
+                    opts.window_size_pixels = null;
                     break;
                 },
                 'w' => {
                     const v = try shortValue(args, &i, arg[p + 1 ..], "-w", gpa, fail);
                     opts.window_size_pixels = try parseSize(v, fail, gpa, "-w");
+                    opts.window_size_chars = null;
                     break;
                 },
                 's', 'p', 'd', 'l', 'S' => return failf(gpa, fail, "-{c}: not supported by zinc", .{ch}),
@@ -372,68 +266,62 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8, fail: *ParseFailu
         return failf(gpa, fail, "cannot combine a command with mode option", .{});
     }
 
-    opts.overrides = try overrides.toOwnedSlice(gpa);
-    opts.warnings = try warnings.toOwnedSlice(gpa);
     return opts;
 }
 
-test "parse config, overrides, command and ordering" {
-    const gpa = std.testing.allocator;
-    var fail = ParseFailure{};
-    const args = [_][]const u8{
-        "zinc", "-c",           "/tmp/zinc.conf", "-mF",                                  "-o", "background=#000",
-        "-o",   "font-size=13", "-f",             "JetBrainsMono Nerd Font:pixelsize=16", "-W", "100x30",
-        "-e",   "htop",         "-d",
-    };
-    const opts = parse(gpa, &args, &fail) catch unreachable;
-    defer {
-        for (opts.overrides) |o| gpa.free(o);
-        gpa.free(opts.overrides);
-        for (opts.warnings) |w| gpa.free(w);
-        gpa.free(opts.warnings);
-        for (opts.command) |c| gpa.free(c);
-        gpa.free(opts.command);
-    }
-    try std.testing.expectEqual(opts.mode, .run);
-    try std.testing.expectEqual(opts.window_mode, .fullscreen);
-    try std.testing.expectEqualStrings("/tmp/zinc.conf", opts.config_path.?);
-    try std.testing.expectEqualStrings("background=#000", opts.overrides[0]);
-    try std.testing.expectEqualStrings("font-size=13", opts.overrides[1]);
-    try std.testing.expectEqualStrings("font-family=JetBrainsMono Nerd Font", opts.overrides[2]);
-    try std.testing.expectEqualStrings("font-size=12", opts.overrides[3]);
-    try std.testing.expectEqualStrings("window-width=100", opts.overrides[4]);
-    try std.testing.expectEqualStrings("window-height=30", opts.overrides[5]);
-    try std.testing.expectEqualStrings("htop", opts.command[0]);
+fn freeCommand(gpa: std.mem.Allocator, opts: *const Options) void {
+    for (opts.command) |c| gpa.free(c);
+    if (opts.command.len > 0) gpa.free(opts.command);
 }
 
-test "short values and -- terminator" {
+test "parse identity, sizes, clustering and -e command" {
     const gpa = std.testing.allocator;
     var fail = ParseFailure{};
     const args = [_][]const u8{
-        "zinc", "-ooutline=true", "-Tcustom title", "-w640x480",
-        "-a",   "dev.test",       "-t",             "xterm-kitty",
-        "--",   "sh",             "-c",             "echo hi",
+        "zinc", "-mF",    "-T", "title",   "-a", "dev.test", "-t", "xterm-kitty",
+        "-W",   "100x30", "-w", "640x480", "-e", "htop",     "-d",
     };
     const opts = parse(gpa, &args, &fail) catch unreachable;
-    defer {
-        for (opts.overrides) |o| gpa.free(o);
-        gpa.free(opts.overrides);
-        gpa.free(opts.warnings);
-        for (opts.command) |c| gpa.free(c);
-        gpa.free(opts.command);
-    }
-    try std.testing.expectEqualStrings("outline=true", opts.overrides[0]);
-    try std.testing.expectEqualStrings("custom title", opts.title.?);
+    defer freeCommand(gpa, &opts);
+    try std.testing.expectEqual(opts.mode, .run);
+    try std.testing.expectEqual(opts.window_mode, .fullscreen);
+    try std.testing.expectEqualStrings("title", opts.title.?);
     try std.testing.expectEqualStrings("dev.test", opts.app_id.?);
     try std.testing.expectEqualStrings("xterm-kitty", opts.term.?);
-    try std.testing.expectEqual(PixelSize{ .w = 640, .h = 480 }, opts.window_size_pixels.?);
-    try std.testing.expectEqualStrings("sh", opts.command[0]);
-    try std.testing.expectEqualStrings("-c", opts.command[1]);
+    // -W then -w: last wins, the chars size is cleared.
+    try std.testing.expect(opts.window_size_chars == null);
+    try std.testing.expectEqual(Size{ .w = 640, .h = 480 }, opts.window_size_pixels.?);
+    try std.testing.expectEqualStrings("htop", opts.command[0]);
+    try std.testing.expectEqualStrings("-d", opts.command[1]);
+}
+
+test "cwd forms, -- terminator, bare command and bench" {
+    const gpa = std.testing.allocator;
+    var fail = ParseFailure{};
+
+    const a = [_][]const u8{ "zinc", "--cwd", "/tmp", "--", "micro", "file.txt" };
+    const oa = parse(gpa, &a, &fail) catch unreachable;
+    defer freeCommand(gpa, &oa);
+    try std.testing.expectEqualStrings("/tmp", oa.cwd.?);
+    try std.testing.expectEqualStrings("micro", oa.command[0]);
+    try std.testing.expectEqualStrings("file.txt", oa.command[1]);
+
+    const b = [_][]const u8{ "zinc", "-D/tmp", "micro" };
+    const ob = parse(gpa, &b, &fail) catch unreachable;
+    defer freeCommand(gpa, &ob);
+    try std.testing.expectEqualStrings("/tmp", ob.cwd.?);
+    try std.testing.expectEqualStrings("micro", ob.command[0]);
+
+    const c = [_][]const u8{ "zinc", "--bench", "/tmp/in.txt" };
+    const oc = parse(gpa, &c, &fail) catch unreachable;
+    try std.testing.expectEqual(oc.mode, .bench);
+    try std.testing.expectEqualStrings("/tmp/in.txt", oc.bench_path.?);
 }
 
 test "parse errors" {
     const gpa = std.testing.allocator;
     var fail = ParseFailure{};
+
     const bad_size = [_][]const u8{ "zinc", "-W", "100" };
     try std.testing.expectError(error.InvalidArguments, parse(gpa, &bad_size, &fail));
     gpa.free(fail.message);
@@ -442,13 +330,50 @@ test "parse errors" {
     try std.testing.expectError(error.InvalidArguments, parse(gpa, &unknown, &fail));
     gpa.free(fail.message);
 
-    const bad_override = [_][]const u8{ "zinc", "-o", "nope" };
-    try std.testing.expectError(error.InvalidArguments, parse(gpa, &bad_override, &fail));
+    const missing_e = [_][]const u8{ "zinc", "-e" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &missing_e, &fail));
+    gpa.free(fail.message);
+
+    const missing_dd = [_][]const u8{ "zinc", "--" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &missing_dd, &fail));
+    gpa.free(fail.message);
+
+    const conflict = [_][]const u8{ "zinc", "--version", "-e", "micro" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &conflict, &fail));
+    gpa.free(fail.message);
+
+    const unsupported = [_][]const u8{ "zinc", "--config=/tmp/x.conf" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &unsupported, &fail));
     gpa.free(fail.message);
 
     const server = [_][]const u8{ "zinc", "--server" };
     try std.testing.expectError(error.InvalidArguments, parse(gpa, &server, &fail));
     gpa.free(fail.message);
+
+    const attached_e = [_][]const u8{ "zinc", "-ebtop" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &attached_e, &fail));
+    gpa.free(fail.message);
+
+    const attached_cluster = [_][]const u8{ "zinc", "-mebtop" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &attached_cluster, &fail));
+    gpa.free(fail.message);
+
+    const zero_size = [_][]const u8{ "zinc", "-W", "0x24" };
+    try std.testing.expectError(error.InvalidArguments, parse(gpa, &zero_size, &fail));
+    gpa.free(fail.message);
+}
+
+test "size last-wins in both orders and --class alias" {
+    const gpa = std.testing.allocator;
+    var fail = ParseFailure{};
+
+    const a = [_][]const u8{ "zinc", "-w", "640x480", "-W", "80x24", "--class=dev.test", "-e", "top" };
+    const oa = parse(gpa, &a, &fail) catch unreachable;
+    defer freeCommand(gpa, &oa);
+    try std.testing.expect(oa.window_size_pixels == null);
+    try std.testing.expectEqual(Size{ .w = 80, .h = 24 }, oa.window_size_chars.?);
+    try std.testing.expectEqualStrings("dev.test", oa.app_id.?);
+    try std.testing.expectEqualStrings("top", oa.command[0]);
 }
 
 test "-e ends option parsing and runs the rest" {
@@ -456,13 +381,7 @@ test "-e ends option parsing and runs the rest" {
     var fail = ParseFailure{};
     const args = [_][]const u8{ "zinc", "-T", "title", "-e", "-ls", "--flag" };
     const opts = parse(gpa, &args, &fail) catch unreachable;
-    defer {
-        for (opts.overrides) |o| gpa.free(o);
-        gpa.free(opts.overrides);
-        gpa.free(opts.warnings);
-        for (opts.command) |c| gpa.free(c);
-        gpa.free(opts.command);
-    }
+    defer freeCommand(gpa, &opts);
     try std.testing.expectEqualStrings("title", opts.title.?);
     try std.testing.expectEqualStrings("-ls", opts.command[0]);
     try std.testing.expectEqualStrings("--flag", opts.command[1]);

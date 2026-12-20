@@ -5,7 +5,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const config_mod = @import("config.zig");
-const config_loader = @import("config/loader.zig");
 const cli_mod = @import("cli.zig");
 const context_mod = @import("context.zig");
 const wayland_mod = @import("backend/wayland.zig");
@@ -17,12 +16,8 @@ const linux = std.os.linux;
 extern fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 
 fn freeOptions(gpa: std.mem.Allocator, opts: *const cli_mod.Options) void {
-    for (opts.overrides) |o| gpa.free(o);
-    gpa.free(opts.overrides);
-    for (opts.warnings) |w| gpa.free(w);
-    gpa.free(opts.warnings);
     for (opts.command) |arg| gpa.free(arg);
-    gpa.free(opts.command);
+    if (opts.command.len > 0) gpa.free(opts.command);
 }
 
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
@@ -49,8 +44,6 @@ pub fn main(init: std.process.Init) !void {
     };
     defer freeOptions(gpa, &opts);
 
-    for (opts.warnings) |warning| printStderr(io, "zinc: warning: {s}\n", .{warning});
-
     switch (opts.mode) {
         .help => {
             var buf: [4096]u8 = undefined;
@@ -64,16 +57,6 @@ pub fn main(init: std.process.Init) !void {
             var w = std.Io.File.stdout().writer(io, &vb);
             try w.interface.print("zinc {s} (zig {s})\n", .{ build_options.version, builtin.zig_version_string });
             try w.interface.flush();
-            return;
-        },
-        .check_config => {
-            var rep = config_loader.check(gpa, opts.config_path, opts.overrides);
-            defer rep.deinit(gpa);
-            var eb: [2048]u8 = undefined;
-            var w = std.Io.File.stderr().writer(io, &eb);
-            for (rep.messages.items) |msg| w.interface.print("zinc: {s}\n", .{msg}) catch {};
-            try w.interface.flush();
-            if (!rep.ok()) std.process.exit(1);
             return;
         },
         .smoke => {
@@ -99,24 +82,6 @@ pub fn main(init: std.process.Init) !void {
             return;
         },
         .run => {},
-    }
-
-    if (opts.config_path) |path| {
-        if (!config_loader.fileExists(path)) {
-            printStderr(io, "zinc: cannot read config '{s}'\n", .{path});
-            std.process.exit(1);
-        }
-    }
-    if (opts.overrides.len > 0) {
-        var rep = config_loader.checkOverrides(gpa, opts.overrides);
-        defer rep.deinit(gpa);
-        if (!rep.ok()) {
-            var eb: [2048]u8 = undefined;
-            var w = std.Io.File.stderr().writer(io, &eb);
-            for (rep.messages.items) |msg| w.interface.print("zinc: {s}\n", .{msg}) catch {};
-            w.interface.flush() catch {};
-            std.process.exit(1);
-        }
     }
 
     // Default: run the terminal. Opens a Wayland window; the USER runs this.

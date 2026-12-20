@@ -44,6 +44,7 @@ pub const RuntimeConfig = struct {
     cursor_trail_ms: ?u16 = null,
     smooth_scroll: ?bool = null,
     smooth_scroll_ms: ?u16 = null,
+    selection_autoscroll: ?bool = null,
     scroll_step: ?u32 = null,
     find_match_numbers: ?bool = null,
     find_number_scale: ?u8 = null,
@@ -298,6 +299,8 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             if (std.fmt.parseInt(u16, trimQuotes(val), 10)) |m| {
                 if (m <= 1000) cfg.smooth_scroll_ms = m;
             } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "selection-autoscroll") or std.ascii.eqlIgnoreCase(key, "selection_autoscroll")) {
+            if (parseBool(val)) |b| cfg.selection_autoscroll = b;
         } else if (std.ascii.eqlIgnoreCase(key, "scroll-step") or std.ascii.eqlIgnoreCase(key, "scroll_step")) {
             if (std.fmt.parseInt(u32, trimQuotes(val), 10)) |s| {
                 if (s >= 1 and s <= 100) cfg.scroll_step = s;
@@ -516,6 +519,7 @@ test "parse complete config content" {
         \\cursor-trail-ms = 250
         \\smooth-scroll = false
         \\smooth-scroll-ms = 200
+        \\selection-autoscroll = false
         \\scroll-step = 5
         \\dir-cd-mod = ctrl
         \\dir-open-mod = shift
@@ -554,6 +558,7 @@ test "parse complete config content" {
     try std.testing.expectEqual(@as(?u16, 250), cfg.cursor_trail_ms);
     try std.testing.expectEqual(@as(?bool, false), cfg.smooth_scroll);
     try std.testing.expectEqual(@as(?u16, 200), cfg.smooth_scroll_ms);
+    try std.testing.expectEqual(@as(?bool, false), cfg.selection_autoscroll);
     try std.testing.expectEqual(@as(?u32, 5), cfg.scroll_step);
     try std.testing.expectEqual(true, cfg.dir_cd_mod.?.ctrl);
     try std.testing.expectEqual(false, cfg.dir_cd_mod.?.shift);
@@ -668,65 +673,4 @@ test "parse session-inherit-cwd" {
 
     parse("session-inherit-cwd = false\n", &cfg, std.testing.allocator);
     try std.testing.expectEqual(@as(?bool, false), cfg.session_inherit_cwd);
-}
-
-/// Case-insensitive key comparison where `-` and `_` are interchangeable.
-/// Used by config validation; the parser itself keeps its explicit alias list.
-pub fn keyIs(key: []const u8, name: []const u8) bool {
-    if (key.len != name.len) return false;
-    for (key, name) |a, b| {
-        const al = std.ascii.toLower(a);
-        const bl = std.ascii.toLower(b);
-        if (al == bl) continue;
-        if ((al == '-' and bl == '_') or (al == '_' and bl == '-')) continue;
-        return false;
-    }
-    return true;
-}
-
-/// Keys the parser understands, plus the version stamp the loader reads.
-pub fn isKnownKey(raw_key: []const u8) bool {
-    const key = std.mem.trim(u8, raw_key, " \t\r");
-    const names = [_][]const u8{
-        "font-size",            "font-subpixel",      "font-nerd-symbols",
-        "alpha-blending",       "font-family",        "font",
-        "padding-x",            "pad-x",              "padding-y",
-        "pad-y",                "alt-padding-x",      "alt-pad-x",
-        "alt-padding-y",        "alt-pad-y",          "background",
-        "bg",                   "foreground",         "fg",
-        "selection-background", "selection-bg",       "selection-foreground",
-        "selection-fg",         "cursor-color",       "link-color",
-        "palette",              "background-opacity", "opacity",
-        "cursor-style",         "cursor-blink",       "cursor-thickness",
-        "cursor-thick",         "cursor-thick-px",    "selection-single-cell",
-        "cursor-glide",         "cursor-glide-ms",    "cursor-overshoot",
-        "cursor-trail-ms",      "smooth-scroll",      "smooth-scroll-ms",
-        "scroll-step",          "find-match-numbers", "find-number-scale",
-        "decorations",          "decoration",         "window-decorations",
-        "editor-command",       "editor",             "editor-command-terminal",
-        "dir-cd-mod",           "dir-open-mod",       "dir-cd-ls",
-        "shell",                "command",            "login-shell",
-        "session-inherit-cwd",  "tab-bar",            "tab-inherit-cwd",
-        "tab-close-confirm",    "tab-alt-digits",     "window-width",
-        "window-height",        "window-size",        "initial-window-size",
-        "config-version",
-    };
-    for (names) |name| {
-        if (keyIs(key, name)) return true;
-    }
-    return paletteKeyIndex(key) != null;
-}
-
-test "known key coverage" {
-    try std.testing.expect(isKnownKey("font-size"));
-    try std.testing.expect(isKnownKey("font_size"));
-    try std.testing.expect(isKnownKey("Background"));
-    try std.testing.expect(isKnownKey("regular7"));
-    try std.testing.expect(isKnownKey("bright0"));
-    try std.testing.expect(isKnownKey("color255"));
-    try std.testing.expect(isKnownKey("palette"));
-    try std.testing.expect(isKnownKey("config-version"));
-    try std.testing.expect(!isKnownKey("color256"));
-    try std.testing.expect(!isKnownKey("term"));
-    try std.testing.expect(!isKnownKey("nonsense"));
 }

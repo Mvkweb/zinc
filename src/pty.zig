@@ -49,6 +49,7 @@ pub const SpawnError = error{
     OpenSlave,
     Dup2,
     ExecFailed,
+    OutOfMemory,
 };
 
 pub const Child = struct {
@@ -125,6 +126,7 @@ pub fn spawnShell(
 /// Fork an explicit argv (command + arguments) on a new PTY instead of the
 /// shell. Used by `zinc command [ARGS...]` for the first tab.
 pub fn spawnCommand(
+    gpa: std.mem.Allocator,
     cols: u16,
     rows: u16,
     px_w: u16,
@@ -133,10 +135,12 @@ pub fn spawnCommand(
     argv: []const [:0]const u8,
     start_cwd: ?[]const u8,
 ) SpawnError!Child {
-    if (argv.len == 0 or argv.len > 64) return error.ExecFailed;
-    var args: [65]?[*:0]const u8 = undefined;
+    if (argv.len == 0) return error.ExecFailed;
+    // Heap pointer array (no arbitrary argv cap). Freed here once spawnPty
+    // returns: the forked child holds its own address-space copy across exec.
+    const args = gpa.allocSentinel(?[*:0]const u8, argv.len, null) catch return error.OutOfMemory;
+    defer gpa.free(args);
     for (argv, 0..) |arg, i| args[i] = arg.ptr;
-    args[argv.len] = null;
     return spawnPty(
         cols,
         rows,
@@ -146,7 +150,7 @@ pub fn spawnCommand(
         null,
         false,
         start_cwd,
-        @ptrCast(&args),
+        args.ptr,
     );
 }
 
