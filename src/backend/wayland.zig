@@ -5536,8 +5536,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         /// Edge zone under the pointer for the live selection drag,
         /// or null when no drag is parked in a zone the viewport can
-        /// serve. The top chrome (header/tab strip) never counts:
-        /// motion there belongs to the chrome, not the grid.
+        /// serve. The pointer above the grid (negative row, including
+        /// the chrome strip) is the top past-grid zone, symmetric with
+        /// dragging below the window: during an active drag it belongs
+        /// to the selection, not the chrome hover handlers.
         fn selEdgeAt(self: *Self) ?selection_mod.EdgeScroll {
             if (!self.selection_autoscroll) return null;
             if (!self.sel_drag or !self.sel.active or !self.sel.drag_moved) return null;
@@ -5545,8 +5547,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (cfg.indium and self.menu.open) return null;
             const rows = self.ctx.grid.rows;
             if (rows == 0 or self.cell_h <= 0) return null;
-            const py: i32 = self.ptrPxY(self.ptr_sy);
-            if (py < @as(i32, @intCast(self.chromeHeight()))) return null;
             return selection_mod.edgeScrollAt(self.ptrRowF(), rows);
         }
 
