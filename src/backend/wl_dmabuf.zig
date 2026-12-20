@@ -87,6 +87,15 @@ pub const SubsurfaceDmabuf = struct {
 
     active: bool = false,
     unavailable: bool = false,
+    /// Set when the v4 default feedback sequence completes (onFeedbackDone).
+    /// The worker init message carries mods/dev_id from this feedback, so
+    /// ensureActive waits for it on v4 instead of racing the worker with an
+    /// empty modifier list.
+    feedback_done: bool = false,
+    /// Bounded worker retry: failFallback counts failures and latches
+    /// unavailable only at the cap, with a frame cooldown between tries.
+    fail_count: u8 = 0,
+    retry_cooldown: u32 = 0,
     sync_mode: bool = false,
     has_drawn: bool = false,
     in_flight: bool = false,
@@ -276,6 +285,7 @@ pub const SubsurfaceDmabuf = struct {
 
     fn onFeedbackDone(data: ?*anyopaque, fb: ?*P.LinuxDmabufFeedback) callconv(.c) void {
         const self: *Self = @ptrCast(@alignCast(data orelse return));
+        self.feedback_done = true;
         self.unmapFormatTable();
         if (fb) |f| {
             c.wl_proxy_marshal(@ptrCast(f), P.linux_dmabuf.FEEDBACK_DESTROY);
@@ -330,10 +340,21 @@ pub const SubsurfaceDmabuf = struct {
     ) bool {
         if (self.active) return true;
         if (self.unavailable or w <= 0 or h <= 0) return false;
-        if (self.dmabuf == null) {
-            self.unavailable = true;
+        if (self.retry_cooldown > 0) {
+            self.retry_cooldown -= 1;
             return false;
         }
+        // Not bound yet is transient (registry roundtrip still in flight).
+        // Do not latch: the bind lands a moment later and the next frame
+        // retries. The compositor truly lacking dmabuf just returns false
+        // here every frame, which costs one null check.
+        if (self.dmabuf == null) return false;
+        // On v4 the worker init needs the completed feedback (dev_id and
+        // modifier table). Spawning earlier races it with an empty list.
+        // Gate on the live feedback object, not the version: if feedback
+        // creation failed there is no done event coming, and gating on
+        // version alone would stall on CPU forever.
+        if (self.feedback != null and !self.feedback_done) return false;
         const comp = compositor orelse return false;
         const subc = subcompositor orelse return false;
         const parent_surf = main_surface orelse return false;
@@ -612,7 +633,16 @@ pub const SubsurfaceDmabuf = struct {
     }
 
     fn failFallback(self: *Self) void {
-        self.unavailable = true;
+        if (self.unavailable) return;
+        // Bounded retry instead of a permanent session-wide CPU fallback on
+        // one transient worker failure. Latches only at the cap.
+        self.fail_count +|= 1;
+        if (self.fail_count >= 3) {
+            self.unavailable = true;
+        } else {
+            self.retry_cooldown = 30;
+        }
+        std.debug.print("zinc: gpu worker failed ({d}/3), falling back to cpu rendering\n", .{self.fail_count});
         self.deactivate(null, null);
     }
 
@@ -668,6 +698,7 @@ pub const SubsurfaceDmabuf = struct {
                                 s.busy = true;
                                 if (!self.has_drawn) out.attached_first = true;
                                 self.has_drawn = true;
+                                self.fail_count = 0;
                             }
                         }
                     }
