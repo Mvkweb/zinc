@@ -76,12 +76,14 @@ const PET_VERT_SRC: [:0]const u8 =
     \\layout(location = 2) in vec2 a_uv;
     \\uniform mat4 u_mvp;
     \\uniform mat4 u_nrm;
+    \\uniform float u_y_sign;
     \\out vec2 v_uv;
     \\out vec3 v_n;
     \\void main() {
     \\    v_uv = a_uv;
     \\    v_n = (u_nrm * vec4(a_norm, 0.0)).xyz;
     \\    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    \\    gl_Position.y *= u_y_sign;
     \\}
 ;
 
@@ -109,6 +111,9 @@ const PET_FRAG_SRC: [:0]const u8 =
     \\}
 ;
 
+/// Why the last draw() emitted nothing. Diagnostic only.
+pub const SkipReason = enum { none, no_program, empty_rect, no_parts, no_textured_parts };
+
 /// GLES 3.0 mesh renderer for one Indium pet. Crisp voxel look contract:
 /// NEAREST textures, no mipmaps, alpha cutout, double-sided (no cull),
 /// depth-tested, soft Lambert + Fresnel accent rim (mirrors
@@ -123,12 +128,19 @@ pub const PetGpu = struct {
     tex_unlit: [4]bool = @splat(false),
     tex_count: u32 = 0,
     geo_version: u64 = 0,
+    skip_reason: SkipReason = .none,
     u_mvp: GLint = -1,
     u_nrm: GLint = -1,
     u_tex: GLint = -1,
     u_accent: GLint = -1,
     u_unlit: GLint = -1,
     u_opacity: GLint = -1,
+    u_y_sign: GLint = -1,
+    /// Rendering into a top-row-first target (the dmabuf worker's slot
+    /// FBO): mirror clip-space Y and use top-left viewport/scissor math,
+    /// matching the 2D renderer's `flip_y`. Without this the mesh came
+    /// out vertically mirrored on the dmabuf path only.
+    flip_y: bool = false,
     parts: std.ArrayList(pet_mod.Part) = .empty,
 
     fn compile(gl: Procs, kind: GLenum, src: [:0]const u8) !GLuint {
@@ -170,6 +182,7 @@ pub const PetGpu = struct {
         p.u_accent = gl.getUniformLocation(prog, "u_accent");
         p.u_unlit = gl.getUniformLocation(prog, "u_unlit");
         p.u_opacity = gl.getUniformLocation(prog, "u_opacity");
+        p.u_y_sign = gl.getUniformLocation(prog, "u_y_sign");
 
         var vao: GLuint = 0;
         gl.genVertexArrays(1, @ptrCast(&vao));
@@ -291,18 +304,33 @@ pub const PetGpu = struct {
         win_w: i32,
         win_h: i32,
     ) void {
-        if (self.program == 0 or rw <= 0 or rh <= 0 or clip_w <= 0 or clip_h <= 0 or win_w <= 0 or win_h <= 0 or self.parts.items.len == 0) return;
+        self.skip_reason = .none;
+        if (rw <= 0 or rh <= 0 or clip_w <= 0 or clip_h <= 0 or win_w <= 0 or win_h <= 0) {
+            self.skip_reason = .empty_rect;
+            return;
+        }
+        if (self.program == 0) {
+            self.skip_reason = .no_program;
+            return;
+        }
+        if (self.parts.items.len == 0) {
+            self.skip_reason = .no_parts;
+            return;
+        }
         const gl = self.gl;
         // Screen rects are top-left origin; GL viewport/scissor are
         // bottom-left. The viewport stays the FULL mesh rect (matrices
         // were framed for it); only the scissor clips. Depth clear is
         // scissor-constrained too.
-        gl.viewport(rx, win_h - (ry + rh), rw, rh);
+        // With flip_y the target's row 0 is the image top, so top-left
+        // coords map straight through.
+        gl.viewport(rx, if (self.flip_y) ry else win_h - (ry + rh), rw, rh);
         gl.enable(GL_SCISSOR_TEST);
-        gl.scissor(clip_x, win_h - (clip_y + clip_h), clip_w, clip_h);
+        gl.scissor(clip_x, if (self.flip_y) clip_y else win_h - (clip_y + clip_h), clip_w, clip_h);
         gl.enable(GL_DEPTH_TEST);
         gl.depthFunc(GL_LESS); // matches CPU rasterizer (strict <)
         gl.depthMask(GL_TRUE);
+        gl.clearDepthf(1.0);
         gl.clear(GL_DEPTH_BUFFER_BIT);
         gl.enable(GL_BLEND);
         gl.blendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -314,15 +342,18 @@ pub const PetGpu = struct {
             @as(f32, @floatFromInt(accent_rgb & 0xFF)) / 255.0,
         );
         gl.uniform1f(self.u_opacity, std.math.clamp(opacity, 0.0, 1.0));
+        gl.uniform1f(self.u_y_sign, if (self.flip_y) -1.0 else 1.0);
         gl.activeTexture(GL_TEXTURE0);
         gl.uniform1i(self.u_tex, 0);
         gl.bindVertexArray(self.vao);
 
+        var drawn: usize = 0;
         for (self.parts.items) |part| {
             if (part.bone >= bone_mvp.len or part.bone >= bone_nrm.len) continue;
             if (part.material >= self.tex_count) continue;
             const tex = self.textures[part.material];
             if (tex == 0) continue;
+            drawn += 1;
             gl.bindTexture(GL_TEXTURE_2D, tex);
             gl.uniformMatrix4fv(self.u_mvp, 1, GL_FALSE, &bone_mvp[part.bone]);
             gl.uniformMatrix4fv(self.u_nrm, 1, GL_FALSE, &bone_nrm[part.bone]);
@@ -330,6 +361,7 @@ pub const PetGpu = struct {
             gl.drawElements(GL_TRIANGLES, @intCast(part.idx_count), GL_UNSIGNED_INT, @as(usize, @intCast(part.idx_start)) * @sizeOf(u32));
         }
 
+        if (drawn == 0) self.skip_reason = .no_textured_parts;
         gl.bindTexture(GL_TEXTURE_2D, 0);
         gl.bindVertexArray(0);
         gl.depthMask(GL_TRUE);

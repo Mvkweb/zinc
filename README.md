@@ -219,6 +219,32 @@ Run the binary:
 ./zig-out/bin/zinc
 ```
 
+## Command line
+
+Run a command instead of the shell:
+
+```bash
+zinc htop
+zinc --cwd /path -- some-command --flag
+```
+
+Common options:
+
+| Option | Meaning |
+| --- | --- |
+| `-t, --term=TERM` | Set the `TERM` environment value. |
+| `-T, --title=TITLE` | Set the initial window title. |
+| `-a, --app-id=ID` / `--class=ID` | Set the Wayland application ID. |
+| `-m, --maximized` / `-F, --fullscreen` | Start maximized or fullscreen. |
+| `-D, --working-directory=DIR` | Start in `DIR` (`--cwd` is an alias). |
+| `-e COMMAND [ARGS...]` | Run a command; everything after `-e` becomes its arguments. |
+| `-W, --window-size-chars=WxH` | Initial size in character cells. |
+| `-w, --window-size-pixels=WxH` | Initial size in pixels. |
+| `-H, --hold` | Keep the window open after the child exits. |
+| `-v, --version` / `-h, --help` | Print version or usage and exit. |
+
+A command is exec'd directly (no shell), so `zinc -e micro file.txt` works from file managers via the `X-TerminalArg*` keys in zinc's `.desktop` file (xdg-terminal-exec). Unsupported foot flags fail loudly instead of being ignored.
+
 To compile-check without installing or running anything:
 
 ```bash

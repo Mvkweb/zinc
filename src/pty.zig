@@ -49,6 +49,7 @@ pub const SpawnError = error{
     OpenSlave,
     Dup2,
     ExecFailed,
+    OutOfMemory,
 };
 
 pub const Child = struct {
@@ -119,6 +120,51 @@ pub fn spawnShell(
     login_shell: bool,
     start_cwd: ?[]const u8,
 ) SpawnError!Child {
+    return spawnPty(cols, rows, px_w, px_h, term_env, cfg_shell, login_shell, start_cwd, null);
+}
+
+/// Fork an explicit argv (command + arguments) on a new PTY instead of the
+/// shell. Used by `zinc command [ARGS...]` for the first tab.
+pub fn spawnCommand(
+    gpa: std.mem.Allocator,
+    cols: u16,
+    rows: u16,
+    px_w: u16,
+    px_h: u16,
+    term_env: ?[*:0]const u8,
+    argv: []const [:0]const u8,
+    start_cwd: ?[]const u8,
+) SpawnError!Child {
+    if (argv.len == 0) return error.ExecFailed;
+    // Heap pointer array (no arbitrary argv cap). Freed here once spawnPty
+    // returns: the forked child holds its own address-space copy across exec.
+    const args = gpa.allocSentinel(?[*:0]const u8, argv.len, null) catch return error.OutOfMemory;
+    defer gpa.free(args);
+    for (argv, 0..) |arg, i| args[i] = arg.ptr;
+    return spawnPty(
+        cols,
+        rows,
+        px_w,
+        px_h,
+        term_env,
+        null,
+        false,
+        start_cwd,
+        args.ptr,
+    );
+}
+
+fn spawnPty(
+    cols: u16,
+    rows: u16,
+    px_w: u16,
+    px_h: u16,
+    term_env: ?[*:0]const u8,
+    cfg_shell: ?[]const u8,
+    login_shell: bool,
+    start_cwd: ?[]const u8,
+    command_argv: ?[*:null]const ?[*:0]const u8,
+) SpawnError!Child {
     const master_rc = linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .NONBLOCK = true }, 0);
     const master_err = linux.errno(master_rc);
     if (master_err != .SUCCESS) return error.OpenPtmx;
@@ -146,7 +192,7 @@ pub fn spawnShell(
 
     if (pid_rc == 0) {
         // Child: new session, attach slave as controlling terminal.
-        childMain(master, slave_path, cols, rows, px_w, px_h, term_env, cfg_shell, login_shell, start_cwd);
+        childMain(master, slave_path, cols, rows, px_w, px_h, term_env, cfg_shell, login_shell, start_cwd, command_argv);
         unreachable; // childMain execs or exits.
     }
 
@@ -164,6 +210,7 @@ fn childMain(
     cfg_shell: ?[]const u8,
     login_shell: bool,
     start_cwd: ?[]const u8,
+    command_argv: ?[*:null]const ?[*:0]const u8,
 ) noreturn {
     if (linux.errno(linux.setsid()) != .SUCCESS) linux.exit(1);
     const slave_rc = linux.open(slave_path, .{ .ACCMODE = .RDWR }, 0);
@@ -200,6 +247,14 @@ fn childMain(
             _ = setenv("COLORTERM", "truecolor", 1);
             _ = setenv("TERM_PROGRAM", "zinc", 1);
         }
+    }
+
+    // Explicit command: exec argv directly, no shell wrapping.
+    if (command_argv) |args| {
+        if (args[0]) |prog| {
+            _ = execvpe(prog, args, environ);
+        }
+        linux.exit(127);
     }
 
     var shell_buf: [1024:0]u8 = undefined;

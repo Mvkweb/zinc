@@ -152,6 +152,7 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io) !void {
 const config_mod = @import("../config.zig");
 const config_loader = @import("../config/loader.zig");
 const config_writer = @import("../config/writer.zig");
+const cli_mod = @import("../cli.zig");
 const context_mod = @import("../context.zig");
 const pty_mod = @import("../pty.zig");
 const input_kb = @import("../input/keyboard.zig");
@@ -518,6 +519,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         trail_ms: u16 = cfg.cursor_trail_ms,
         smooth_scroll: bool = cfg.smooth_scroll,
         smooth_scroll_ms: u16 = cfg.smooth_scroll_ms,
+        /// Selection-drag edge autoscroll (selection-autoscroll, default on).
+        selection_autoscroll: bool = cfg.selection_autoscroll,
         /// Scrollback rows per wheel notch (runtime scroll-step orelse
         /// comptime default; touchpads scale proportionally off it).
         wheel_step: u32 = cfg.scroll_step,
@@ -714,6 +717,22 @@ pub fn App(comptime cfg: config_mod.Config) type {
         egl_sub: wl_egl_mod.SubsurfaceGl = .{},
         /// Directory inherited from the last active zinc window or set via --cwd.
         startup_cwd: ?[]const u8 = null,
+        /// `zinc command [ARGS...]`: argv for the first tab.
+        command: []const [:0]const u8 = &.{},
+        /// `-H/--hold`: keep the window after the last child exits.
+        hold: bool = false,
+        /// `-t/--term`: TERM value for spawned children.
+        term: ?[]const u8 = null,
+        /// `-T/--title`: initial window title.
+        title: ?[]const u8 = null,
+        /// `-a/--app-id`: Wayland application ID.
+        app_id: ?[]const u8 = null,
+        /// `-m`/`-F`: startup window state.
+        window_mode: cli_mod.WindowMode = .auto,
+        /// `-w/--window-size-pixels`: initial size in pixels.
+        window_size_pixels: ?cli_mod.PixelSize = null,
+        /// `-W/--window-size-chars`: initial size in character cells.
+        window_size_chars: ?cli_mod.PixelSize = null,
         shared_cwd: [4096:0]u8 = undefined,
         repeat_rate: i32 = 0,
         repeat_delay: i32 = 0,
@@ -905,7 +924,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         // -- lifecycle ------------------------------------------------------
 
-        pub fn open(gpa: std.mem.Allocator, io: std.Io, cli_cwd: ?[]const u8) (AppError || std.mem.Allocator.Error)!*Self {
+        pub fn open(gpa: std.mem.Allocator, io: std.Io, opts: *const cli_mod.Options) (AppError || std.mem.Allocator.Error)!*Self {
             comptime cfg.validate();
             P.linkAll();
 
@@ -958,6 +977,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.* = Self{
                 .gpa = gpa,
                 .io = io,
+                .command = opts.command,
+                .hold = opts.hold,
+                .term = opts.term,
+                .title = opts.title,
+                .app_id = opts.app_id,
+                .window_mode = opts.window_mode,
+                .window_size_pixels = opts.window_size_pixels,
+                .window_size_chars = opts.window_size_chars,
                 .ctx = &first_surf.ctx,
                 .ft_face = ft_face,
                 .atlas = atlas,
@@ -993,14 +1020,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .trail_ms = runtime_cfg.cursor_trail_ms orelse cfg.cursor_trail_ms,
                 .smooth_scroll = runtime_cfg.smooth_scroll orelse cfg.smooth_scroll,
                 .smooth_scroll_ms = runtime_cfg.smooth_scroll_ms orelse cfg.smooth_scroll_ms,
+                .selection_autoscroll = runtime_cfg.selection_autoscroll orelse cfg.selection_autoscroll,
                 .wheel_step = runtime_cfg.scroll_step orelse cfg.scroll_step,
                 .dir_cd_mod = runtime_cfg.dir_cd_mod orelse cfg.dir_cd_mod,
                 .dir_open_mod = runtime_cfg.dir_open_mod orelse cfg.dir_open_mod,
             };
             self.ctx.blink_enabled = self.cursor_blink;
             self.ctx.base_cursor_style = self.cursor_style;
-            const init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
-            const init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
+            var init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
+            var init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
+            if (opts.window_size_chars) |cs| {
+                init_cols = @max(15, cs.w);
+                init_rows = @max(3, cs.h);
+            }
             if (init_cols != self.ctx.grid.cols or init_rows != self.ctx.grid.rows) {
                 self.ctx.resize(init_cols, init_rows);
             }
@@ -1229,8 +1261,23 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.dmabuf_sub.initGlobal(@ptrCast(reg), self.name_dmabuf, self.want_dmabuf_v);
             }
 
-            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_TITLE, @as([*:0]const u8, "zinc"));
-            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_APP_ID, @as([*:0]const u8, "io.github.mvkweb.zinc"));
+            var title_buf: [257:0]u8 = undefined;
+            const title_text = self.title orelse "zinc";
+            const title_len = @min(title_text.len, title_buf.len - 1);
+            @memcpy(title_buf[0..title_len], title_text[0..title_len]);
+            title_buf[title_len] = 0;
+            var app_id_buf: [257:0]u8 = undefined;
+            const app_id_text = self.app_id orelse "io.github.mvkweb.zinc";
+            const app_id_len = @min(app_id_text.len, app_id_buf.len - 1);
+            @memcpy(app_id_buf[0..app_id_len], app_id_text[0..app_id_len]);
+            app_id_buf[app_id_len] = 0;
+            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_TITLE, @as([*:0]const u8, @ptrCast(&title_buf)));
+            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_APP_ID, @as([*:0]const u8, @ptrCast(&app_id_buf)));
+            switch (self.window_mode) {
+                .auto => {},
+                .maximized => c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_MAXIMIZED),
+                .fullscreen => c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_FULLSCREEN, @as(?*anyopaque, null)),
+            }
             self.updateMinSize();
             c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_COMMIT);
 
@@ -1399,12 +1446,17 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             // Default pixel size from font metrics until configure says otherwise.
             if (self.width == 0) {
-                const pad: i32 = @intCast(self.currentPadX());
-                const hh: i32 = @intCast(self.chromeHeight());
-                const want_w = @as(i32, self.ctx.grid.cols) * self.cell_w + 2 * pad;
-                const want_h = @as(i32, self.ctx.grid.rows) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
-                self.logical_w = @max(1, self.unscalePxCeil(want_w));
-                self.logical_h = @max(1, self.unscalePxCeil(want_h));
+                if (self.window_size_pixels) |ps| {
+                    self.logical_w = @intCast(ps.w);
+                    self.logical_h = @intCast(ps.h);
+                } else {
+                    const pad: i32 = @intCast(self.currentPadX());
+                    const hh: i32 = @intCast(self.chromeHeight());
+                    const want_w = @as(i32, self.ctx.grid.cols) * self.cell_w + 2 * pad;
+                    const want_h = @as(i32, self.ctx.grid.rows) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
+                    self.logical_w = @max(1, self.unscalePxCeil(want_w));
+                    self.logical_h = @max(1, self.unscalePxCeil(want_h));
+                }
                 self.width = self.scalePx(self.logical_w);
                 self.height = self.scalePx(self.logical_h);
             }
@@ -1416,8 +1468,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ctx.cell_w_px = @intCast(@max(1, self.cell_w));
             self.ctx.cell_h_px = @intCast(@max(1, self.cell_h));
 
-            // Spawn the shell.
-            if (cli_cwd) |sc| {
+            // Spawn the shell (or the explicit command for the first tab).
+            if (opts.cwd) |sc| {
                 if (session_mod.validPath(sc) and session_mod.isDir(sc)) {
                     const n = @min(sc.len, self.shared_cwd.len - 1);
                     @memcpy(self.shared_cwd[0..n], sc[0..n]);
@@ -1428,21 +1480,34 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.startup_cwd = session_mod.read(&self.shared_cwd);
             }
 
-            const term = try gpa.dupeSentinel(u8, cfg.term_env, 0);
+            const term_value = self.term orelse cfg.term_env;
+            const term = try gpa.dupeSentinel(u8, term_value, 0);
             defer gpa.free(term);
             const pty_px = self.ptyPixels(self.ctx.grid.cols, self.ctx.grid.rows);
             const shell_override: ?[]const u8 = self.runtime_cfg.shell orelse (if (cfg.shell.len > 0) cfg.shell else null);
             const login_sh = self.runtime_cfg.login_shell orelse cfg.login_shell;
-            const child = pty_mod.spawnShell(
-                self.ctx.grid.cols,
-                self.ctx.grid.rows,
-                pty_px.w,
-                pty_px.h,
-                term,
-                shell_override,
-                login_sh,
-                self.startup_cwd,
-            ) catch return error.PtyFailed;
+            const child = if (opts.command.len > 0)
+                pty_mod.spawnCommand(
+                    gpa,
+                    self.ctx.grid.cols,
+                    self.ctx.grid.rows,
+                    pty_px.w,
+                    pty_px.h,
+                    term,
+                    opts.command,
+                    self.startup_cwd,
+                ) catch return error.PtyFailed
+            else
+                pty_mod.spawnShell(
+                    self.ctx.grid.cols,
+                    self.ctx.grid.rows,
+                    pty_px.w,
+                    pty_px.h,
+                    term,
+                    shell_override,
+                    login_sh,
+                    self.startup_cwd,
+                ) catch return error.PtyFailed;
             first_surf.pty_pid = child.pid;
             first_surf.pty_fd = child.fd;
             publishCwd(self.startup_cwd orelse self.curCwd());
@@ -2797,7 +2862,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 }
             }
 
-            const term = self.gpa.dupeSentinel(u8, cfg.term_env, 0) catch {
+            const term_value = self.term orelse cfg.term_env;
+            const term = self.gpa.dupeSentinel(u8, term_value, 0) catch {
                 s.deinit(self.gpa);
                 return;
             };
@@ -2826,6 +2892,35 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 return;
             };
             self.enterTab(idx, true);
+        }
+
+        /// --hold: the child exited, but the window stays. Close the PTY,
+        /// reap the child and leave the tab (and its scrollback) on screen.
+        fn detachPty(self: *Self, s: *Surface) void {
+            if (s.pty_fd >= 0) {
+                // Drain output the child printed before exiting so fast
+                // commands (zinc -H -e echo hi) keep their final lines.
+                // The master fd is nonblocking; stop at EAGAIN/EOF/EIO.
+                var drain_buf: [16384]u8 = undefined;
+                var drains: usize = 0;
+                while (drains < 64) : (drains += 1) {
+                    var rrc = linux.read(s.pty_fd, &drain_buf, drain_buf.len);
+                    while (linux.errno(rrc) == .INTR) rrc = linux.read(s.pty_fd, &drain_buf, drain_buf.len);
+                    if (linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+                    // No short-read break: PTY masters return short chunks
+                    // (tty buffer sized) while more output is still queued.
+                    s.ctx.parse(drain_buf[0..rrc]);
+                }
+                _ = linux.close(s.pty_fd);
+                s.pty_fd = -1;
+            }
+            surface_mod.terminateChild(s.pty_pid);
+            s.pty_pid = 0;
+            s.pty_out_q.clearRetainingCapacity();
+            s.pty_out_off = 0;
+            s.activity = false;
+            s.ctx.parse("\r\n[process exited]\r\n");
+            self.needs_render = true;
         }
 
         /// Close a tab: reap its shell, free its context, and re-target the
@@ -4532,6 +4627,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.trail_ms = self.runtime_cfg.cursor_trail_ms orelse cfg.cursor_trail_ms;
             self.smooth_scroll = self.runtime_cfg.smooth_scroll orelse cfg.smooth_scroll;
             self.smooth_scroll_ms = self.runtime_cfg.smooth_scroll_ms orelse cfg.smooth_scroll_ms;
+            self.selection_autoscroll = self.runtime_cfg.selection_autoscroll orelse cfg.selection_autoscroll;
             self.wheel_step = self.runtime_cfg.scroll_step orelse cfg.scroll_step;
             self.dir_cd_mod = self.runtime_cfg.dir_cd_mod orelse cfg.dir_cd_mod;
             self.dir_open_mod = self.runtime_cfg.dir_open_mod orelse cfg.dir_open_mod;
@@ -5142,12 +5238,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     }
                 }
                 if (closed_n > 0) {
-                    var j = closed_n;
-                    while (j > 0) {
-                        j -= 1;
-                        self.closeTab(closed[j]);
+                    // --hold keeps the window alive after its only child
+                    // exits: drop the PTY but keep the tab and surface.
+                    if (self.hold and self.tabs.count() == 1 and closed_n == 1) {
+                        self.detachPty(self.activeSurface());
+                    } else {
+                        var j = closed_n;
+                        while (j > 0) {
+                            j -= 1;
+                            self.closeTab(closed[j]);
+                        }
+                        if (!self.running) break;
                     }
-                    if (!self.running) break;
                 }
                 if (self.config_fd >= 0 and (fds.items[config_idx].revents & linux.POLL.IN) != 0) {
                     self.drainConfigEvents();
@@ -5434,16 +5536,17 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         /// Edge zone under the pointer for the live selection drag,
         /// or null when no drag is parked in a zone the viewport can
-        /// serve. The top chrome (header/tab strip) never counts:
-        /// motion there belongs to the chrome, not the grid.
+        /// serve. The pointer above the grid (negative row, including
+        /// the chrome strip) is the top past-grid zone, symmetric with
+        /// dragging below the window: during an active drag it belongs
+        /// to the selection, not the chrome hover handlers.
         fn selEdgeAt(self: *Self) ?selection_mod.EdgeScroll {
+            if (!self.selection_autoscroll) return null;
             if (!self.sel_drag or !self.sel.active or !self.sel.drag_moved) return null;
             if (self.ctx.alt_active or self.ctx.mouse_mode != .off or self.copy_active or self.find_active) return null;
             if (cfg.indium and self.menu.open) return null;
             const rows = self.ctx.grid.rows;
             if (rows == 0 or self.cell_h <= 0) return null;
-            const py: i32 = self.ptrPxY(self.ptr_sy);
-            if (py < @as(i32, @intCast(self.chromeHeight()))) return null;
             return selection_mod.edgeScrollAt(self.ptrRowF(), rows);
         }
 

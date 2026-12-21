@@ -44,7 +44,8 @@ A list of what zinc does.
 
 ## Sessions
 
-* **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` to start in an explicit directory instead.
+* **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` (or `-D /path`) to start in an explicit directory instead.
+* **Command-line options.** `zinc [OPTIONS...] command [ARGS...]` runs a command in the first tab instead of the shell (direct exec, no shell wrapping; the window exits when it does unless `-H`/`--hold`). `-t` sets the `TERM` value, `-T` the title, `-a`/`--class` the app ID, `-D`/`--cwd` the start directory. `-m` and `-F` start maximized or fullscreen, and `-W`/`-w` set the initial size in character cells or pixels. The `.desktop` file carries the `X-TerminalArg*` keys so xdg-terminal-exec file managers can launch commands here (`zinc -e micro`).
 
 ## Scrollback and reflow
 

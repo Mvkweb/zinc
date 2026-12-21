@@ -98,6 +98,9 @@ pub const Config = struct {
     smooth_scroll: bool = true,
     /// Pixel-glide duration for scrollback jumps (wheel, PgUp/Dn).
     smooth_scroll_ms: u16 = 110,
+    /// Selection-drag edge autoscroll: holding a drag near the top/bottom
+    /// edge scrolls the viewport through history. Set false to disable.
+    selection_autoscroll: bool = true,
     scroll_decay: f32 = 0.05,
     cursor_trail_ms: u16 = 0,
     cursor_trail_decay: f32 = 0.01,

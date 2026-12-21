@@ -136,6 +136,7 @@ const EglFns = struct {
             .drawElements = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).drawElements), "glDrawElements"),
             .depthFunc = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthFunc), "glDepthFunc"),
             .depthMask = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthMask), "glDepthMask"),
+            .clearDepthf = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).clearDepthf), "glClearDepthf"),
         };
     }
 

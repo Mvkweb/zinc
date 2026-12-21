@@ -141,6 +141,9 @@ pub const DEFAULT_CONFIG_TEMPLATE =
     \\# Selection
     \\# Set to true to show a 1-cell highlight on a single click before dragging.
     \\selection-single-cell = false
+    \\# Dragging a selection near the top/bottom edge scrolls through
+    \\# history. Set to false to disable edge autoscroll.
+    \\selection-autoscroll = true
     \\
     \\# Search bar (Ctrl+Shift+F)
     \\# Show match index numbers on screen.
@@ -325,6 +328,7 @@ test "default template parses valid config" {
     try std.testing.expectEqual(@as(?u16, 0), cfg.cursor_trail_ms);
     try std.testing.expectEqual(@as(?bool, true), cfg.smooth_scroll);
     try std.testing.expectEqual(@as(?u16, 110), cfg.smooth_scroll_ms);
+    try std.testing.expectEqual(@as(?bool, true), cfg.selection_autoscroll);
     try std.testing.expectEqual(@as(?u32, 5), cfg.scroll_step);
     try std.testing.expectEqual(@as(?bool, false), cfg.find_match_numbers);
     try std.testing.expectEqual(@as(?u8, 2), cfg.find_number_scale);
@@ -461,17 +465,17 @@ test "template stamp matches CURRENT_CONFIG_VERSION" {
 
 test "template documents every supported key" {
     const keys = [_][]const u8{
-        "font-size",           "font-subpixel",           "font-nerd-symbols",     "alpha-blending",       "font-family",
-        "padding-x",           "padding-y",               "alt-padding-x",         "alt-padding-y",        "decorations",
-        "background",          "foreground",              "selection-background",  "selection-foreground", "cursor-color",
-        "link-color",          "background-opacity",      "cursor-style",          "cursor-blink",         "cursor-thickness",
-        "cursor-glide",        "cursor-glide-ms",         "cursor-overshoot",      "cursor-trail-ms",      "smooth-scroll",
-        "smooth-scroll-ms",    "scroll-step",             "selection-single-cell", "find-match-numbers",   "find-number-scale",
-        "editor-command",      "editor-command-terminal", "dir-cd-mod",            "dir-open-mod",         "dir-cd-ls",
-        "shell",               "login-shell",             "window-width",          "window-height",        "window-size",
-        "session-inherit-cwd", "config-version",          "regular0",              "regular7",             "bright0",
-        "bright7",             "color0",                  "palette = ",            "tab-bar",              "tab-inherit-cwd",
-        "tab-close-confirm",   "tab-alt-digits",
+        "font-size",         "font-subpixel",       "font-nerd-symbols",       "alpha-blending",       "font-family",
+        "padding-x",         "padding-y",           "alt-padding-x",           "alt-padding-y",        "decorations",
+        "background",        "foreground",          "selection-background",    "selection-foreground", "cursor-color",
+        "link-color",        "background-opacity",  "cursor-style",            "cursor-blink",         "cursor-thickness",
+        "cursor-glide",      "cursor-glide-ms",     "cursor-overshoot",        "cursor-trail-ms",      "smooth-scroll",
+        "smooth-scroll-ms",  "scroll-step",         "selection-single-cell",   "selection-autoscroll", "find-match-numbers",
+        "find-number-scale", "editor-command",      "editor-command-terminal", "dir-cd-mod",           "dir-open-mod",
+        "dir-cd-ls",         "shell",               "login-shell",             "window-width",         "window-height",
+        "window-size",       "session-inherit-cwd", "config-version",          "regular0",             "regular7",
+        "bright0",           "bright7",             "color0",                  "palette = ",           "tab-bar",
+        "tab-inherit-cwd",   "tab-close-confirm",   "tab-alt-digits",
     };
     for (keys) |k| {
         try std.testing.expect(std.mem.indexOf(u8, DEFAULT_CONFIG_TEMPLATE, k) != null);

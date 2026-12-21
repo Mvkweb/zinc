@@ -44,6 +44,7 @@ pub const RuntimeConfig = struct {
     cursor_trail_ms: ?u16 = null,
     smooth_scroll: ?bool = null,
     smooth_scroll_ms: ?u16 = null,
+    selection_autoscroll: ?bool = null,
     scroll_step: ?u32 = null,
     find_match_numbers: ?bool = null,
     find_number_scale: ?u8 = null,
@@ -298,6 +299,8 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             if (std.fmt.parseInt(u16, trimQuotes(val), 10)) |m| {
                 if (m <= 1000) cfg.smooth_scroll_ms = m;
             } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "selection-autoscroll") or std.ascii.eqlIgnoreCase(key, "selection_autoscroll")) {
+            if (parseBool(val)) |b| cfg.selection_autoscroll = b;
         } else if (std.ascii.eqlIgnoreCase(key, "scroll-step") or std.ascii.eqlIgnoreCase(key, "scroll_step")) {
             if (std.fmt.parseInt(u32, trimQuotes(val), 10)) |s| {
                 if (s >= 1 and s <= 100) cfg.scroll_step = s;
@@ -516,6 +519,7 @@ test "parse complete config content" {
         \\cursor-trail-ms = 250
         \\smooth-scroll = false
         \\smooth-scroll-ms = 200
+        \\selection-autoscroll = false
         \\scroll-step = 5
         \\dir-cd-mod = ctrl
         \\dir-open-mod = shift
@@ -554,6 +558,7 @@ test "parse complete config content" {
     try std.testing.expectEqual(@as(?u16, 250), cfg.cursor_trail_ms);
     try std.testing.expectEqual(@as(?bool, false), cfg.smooth_scroll);
     try std.testing.expectEqual(@as(?u16, 200), cfg.smooth_scroll_ms);
+    try std.testing.expectEqual(@as(?bool, false), cfg.selection_autoscroll);
     try std.testing.expectEqual(@as(?u32, 5), cfg.scroll_step);
     try std.testing.expectEqual(true, cfg.dir_cd_mod.?.ctrl);
     try std.testing.expectEqual(false, cfg.dir_cd_mod.?.shift);
