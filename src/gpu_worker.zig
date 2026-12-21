@@ -51,8 +51,8 @@ const GL_FRAMEBUFFER: gl_mod.GLenum = 0x8D40;
 const GL_COLOR_ATTACHMENT0: gl_mod.GLenum = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: gl_mod.GLenum = 0x8CD5;
 const GL_RENDERBUFFER: gl_mod.GLenum = 0x8D41;
-const GL_DEPTH_ATTACHMENT: gl_mod.GLenum = 0x8D20;
-const GL_DEPTH_COMPONENT24: gl_mod.GLenum = 0x81A5;
+const GL_DEPTH_ATTACHMENT: gl_mod.GLenum = 0x8D00;
+const GL_DEPTH_COMPONENT24: gl_mod.GLenum = 0x81A6;
 
 fn lookupOpt(lib: *std.DynLib, comptime OptFn: type, name: [:0]const u8) OptFn {
     return lib.lookup(@typeInfo(OptFn).optional.child, name);
@@ -259,6 +259,7 @@ const EglGlesFns = struct {
             .drawElements = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).drawElements), "glDrawElements"),
             .depthFunc = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthFunc), "glDepthFunc"),
             .depthMask = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).depthMask), "glDepthMask"),
+            .clearDepthf = try loader.get(self, @TypeOf(@as(gl_mod.Procs, undefined).clearDepthf), "glClearDepthf"),
         };
     }
 
@@ -273,6 +274,13 @@ const Slot = struct {
     egl_img: ?*anyopaque = null,
     tex: gl_mod.GLuint = 0,
     fbo: gl_mod.GLuint = 0,
+    // Per-slot depth renderbuffer for the pet pass, allocated lazily on
+    // the slot's first pet frame and freed with the slot. The Phase 4
+    // design shared one RBO across slots and attached it per frame; on
+    // this NVIDIA EGL stack that returns FboIncomplete every frame. The
+    // original per-slot attachment (8759ef6) worked live.
+    depth_rbo: gl_mod.GLuint = 0,
+    depth_attached: bool = false,
 };
 
 const Worker = struct {
@@ -294,14 +302,10 @@ const Worker = struct {
     win_h: i32 = 0,
     pet_synced_version: u64 = 0,
     pet_synced: bool = false,
-    // Shared lazy depth renderbuffer for the pet pass: allocated on
-    // first pet frame at window size, attached to the active slot FBO
-    // per pet frame (sequential rendering makes sharing safe).
-    pet_depth_rbo: gl_mod.GLuint = 0,
-    pet_depth_w: i32 = 0,
-    pet_depth_h: i32 = 0,
     pet_sync_warned: bool = false,
     pet_depth_warned: bool = false,
+    pet_skip_warned: bool = false,
+    pet_prev_present: bool = false,
     pet_mvp: std.ArrayList(pet_mod.Mat4) = .empty,
     pet_nrm: std.ArrayList(pet_mod.Mat4) = .empty,
 
@@ -319,7 +323,11 @@ const Worker = struct {
             try self.pet_mvp.append(gpa, mats[i * 16 ..][0..16].*);
             try self.pet_nrm.append(gpa, mats[(bone_n + i) * 16 ..][0..16].*);
         }
-        if (self.pet_synced and msg.pet_generation == self.pet_synced_version) return;
+        // Gate on the renderer actually holding this generation, not only
+        // our local flag: if GL state was lost (context/slot recreation)
+        // while pet_synced stayed set, re-upload instead of drawing with
+        // empty geometry forever.
+        if (self.pet_synced and msg.pet_generation == self.pet_synced_version and self.renderer.petVersion() == msg.pet_generation) return;
 
         const vert_count: usize = msg.pet_vert_count;
         const idx_count: usize = msg.pet_idx_count;
@@ -364,36 +372,44 @@ const Worker = struct {
         self.pet_synced = true;
     }
 
-    /// Attach the shared depth renderbuffer to `fbo`, allocating it
-    /// lazily at the current window size (recreated on resize).
-    /// Rendering is sequential (one in-flight frame), so one depth
-    /// buffer serves all slots; its contents never persist.
-    fn ensurePetDepth(self: *Worker, fbo: gl_mod.GLuint) !void {
-        if (self.pet_depth_rbo == 0 or self.pet_depth_w != self.win_w or self.pet_depth_h != self.win_h) {
-            if (self.pet_depth_rbo != 0) self.egl_fns.glDeleteRenderbuffers(1, @ptrCast(&self.pet_depth_rbo));
-            self.egl_fns.glGenRenderbuffers(1, @ptrCast(&self.pet_depth_rbo));
-            if (self.pet_depth_rbo == 0) return error.PetDepthFailed;
-            self.egl_fns.glBindRenderbuffer(GL_RENDERBUFFER, self.pet_depth_rbo);
+    /// Attach this slot's own depth renderbuffer, allocating it lazily
+    /// on the slot's first pet frame at the current window size (slots
+    /// are recreated on resize, which frees these with them). A shared
+    /// RBO attached per frame returned FboIncomplete on every pet frame
+    /// on the owner's NVIDIA stack, so attachments stay per-slot and
+    /// permanent from first pet use, as in the original pet landing.
+    fn ensurePetDepth(self: *Worker, slot: *Slot, slot_idx: usize) !void {
+        if (slot.depth_attached) return;
+        if (slot.depth_rbo == 0) {
+            self.egl_fns.glGenRenderbuffers(1, @ptrCast(&slot.depth_rbo));
+            if (slot.depth_rbo == 0) return error.PetDepthFailed;
+            self.egl_fns.glBindRenderbuffer(GL_RENDERBUFFER, slot.depth_rbo);
             self.egl_fns.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, self.win_w, self.win_h);
-            self.pet_depth_w = self.win_w;
-            self.pet_depth_h = self.win_h;
         }
-        self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        self.egl_fns.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.pet_depth_rbo);
-        if (self.egl_fns.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, slot.fbo);
+        self.egl_fns.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, slot.depth_rbo);
+        const status = self.egl_fns.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            // Detach immediately so this slot is never left carrying an
+            // incomplete depth attachment into later frames.
+            self.egl_fns.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+            if (!self.pet_depth_warned) {
+                self.pet_depth_warned = true;
+                std.debug.print("zinc-gpu: pet depth incomplete status=0x{x} slot={d} win={d}x{d}\n", .{ status, slot_idx, self.win_w, self.win_h });
+            }
             return error.FboIncomplete;
         }
+        slot.depth_attached = true;
     }
 
     fn destroySlots(self: *Worker) void {
         self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (self.pet_depth_rbo != 0) {
-            self.egl_fns.glDeleteRenderbuffers(1, @ptrCast(&self.pet_depth_rbo));
-            self.pet_depth_rbo = 0;
-            self.pet_depth_w = 0;
-            self.pet_depth_h = 0;
-        }
         for (&self.slots) |*s| {
+            if (s.depth_rbo != 0) {
+                self.egl_fns.glDeleteRenderbuffers(1, @ptrCast(&s.depth_rbo));
+                s.depth_rbo = 0;
+            }
+            s.depth_attached = false;
             if (s.fbo != 0) {
                 self.egl_fns.glDeleteFramebuffers(1, @ptrCast(&s.fbo));
                 s.fbo = 0;
@@ -540,8 +556,8 @@ const Worker = struct {
             self.egl_fns.glGenFramebuffers(1, @ptrCast(&s.fbo));
             self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
             self.egl_fns.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl_mod.GL_TEXTURE_2D, s.tex, 0);
-            // No depth attachment here: the pet pass attaches the
-            // shared lazy depth renderbuffer per frame (ensurePetDepth).
+            // No depth attachment here: the pet pass lazily attaches
+            // this slot's own depth renderbuffer (ensurePetDepth).
             if (self.egl_fns.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
                 self.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 return error.FboIncomplete;
@@ -775,9 +791,19 @@ pub fn main(init: std.process.Init) !void {
                     // (previous geometry remains bound on failure).
                     if (w.syncPet(&msg, shm)) |_| {
                         w.pet_sync_warned = false;
-                        if (w.ensurePetDepth(w.slots[si].fbo)) |_| {
+                        if (w.ensurePetDepth(&w.slots[si], si)) |_| {
                             w.pet_depth_warned = false;
+                            w.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, w.slots[si].fbo);
                             w.renderer.drawPet(w.pet_mvp.items, w.pet_nrm.items, msg.pet_accent, msg.pet_opacity, msg.pet_x, msg.pet_y, msg.pet_w, msg.pet_h, msg.pet_clip_x, msg.pet_clip_y, msg.pet_clip_w, msg.pet_clip_h, w.win_w, w.win_h);
+                            const reason = w.renderer.petSkipReason();
+                            if (reason != .none) {
+                                if (!w.pet_skip_warned) {
+                                    w.pet_skip_warned = true;
+                                    std.debug.print("zinc-gpu: pet draw skipped: {s}\n", .{@tagName(reason)});
+                                }
+                            } else {
+                                w.pet_skip_warned = false;
+                            }
                         } else |err| {
                             if (!w.pet_depth_warned) {
                                 w.pet_depth_warned = true;
@@ -790,6 +816,16 @@ pub fn main(init: std.process.Init) !void {
                             std.log.warn("pet sync failed: {t}", .{err});
                         }
                     }
+                    w.pet_prev_present = true;
+                } else {
+                    // Descriptor dropped to zero after the pet was present:
+                    // parent stopped sending it (placement went null or
+                    // ineligible). Warn once per disappearance episode.
+                    if (w.pet_prev_present and !w.pet_skip_warned) {
+                        w.pet_skip_warned = true;
+                        std.debug.print("zinc-gpu: pet descriptor dropped to zero (w={d} h={d} bones={d} gen={d})\n", .{ msg.pet_w, msg.pet_h, msg.pet_bone_count, msg.pet_generation });
+                    }
+                    w.pet_prev_present = false;
                 }
                 w.egl_fns.glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 w.egl_fns.glFinish();

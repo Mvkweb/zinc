@@ -120,6 +120,7 @@ pub const Procs = struct {
     drawElements: *const fn (GLenum, GLsizei, GLenum, usize) callconv(.c) void,
     depthFunc: *const fn (GLenum) callconv(.c) void,
     depthMask: *const fn (GLboolean) callconv(.c) void,
+    clearDepthf: *const fn (f32) callconv(.c) void,
 };
 
 pub const OpKind = enum(u8) {
@@ -1379,7 +1380,15 @@ pub const Renderer = struct {
         win_h: i32,
     ) void {
         const p = &(self.pet orelse return);
+        p.flip_y = self.flip_y;
         p.draw(bone_mvp, bone_nrm, accent_rgb, opacity, rx, ry, rw, rh, clip_x, clip_y, clip_w, clip_h, win_w, win_h);
+    }
+
+    /// Why the last pet draw emitted nothing (diagnostic for the worker
+    /// warn-once path). A null PetGpu reports no_program.
+    pub fn petSkipReason(self: *Self) pet_gl.SkipReason {
+        if (self.pet) |*p| return p.skip_reason;
+        return .no_program;
     }
 
     /// In-process EGL path: find the topmost pet layer, upload on version

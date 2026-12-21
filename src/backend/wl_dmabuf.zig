@@ -120,6 +120,7 @@ pub const SubsurfaceDmabuf = struct {
     frame_seq: u64 = 0,
     pet_synced_version: u64 = 0,
     pet_synced: bool = false,
+    pet_place_warned: bool = false,
 
     slots: [ipc.MAX_SLOTS]BufSlot = @splat(.{}),
     old_buffers: [ipc.MAX_SLOTS]?*P.Buffer = @splat(null),
@@ -549,6 +550,12 @@ pub const SubsurfaceDmabuf = struct {
         if (self.win_w != w or self.win_h != h) {
             self.win_w = w;
             self.win_h = h;
+            // Force a geometry/texture recopy on the first post-resize
+            // frame: a pre-resize upload frame can be silently dropped by
+            // the worker's gen check, which would otherwise desync the
+            // parent's optimistic pet_synced flag against the worker.
+            self.pet_synced = false;
+            self.pet_synced_version = 0;
             self.gen +%= 1;
             if (self.gen == 0) self.gen = 1;
             self.in_flight = false;
@@ -811,7 +818,16 @@ pub const SubsurfaceDmabuf = struct {
         var pet_tex_h: [ipc.PET_MAX_MATS]u32 = @splat(0);
         var pet_tex_off: [ipc.PET_MAX_MATS]u32 = @splat(0);
         var pet_unlit: [ipc.PET_MAX_MATS]u32 = @splat(0);
-        if (indium_mod.petPlacement(layers, px, py, cw, ch, w, h)) |place| {
+        const place_opt = indium_mod.petPlacement(layers, px, py, cw, ch, w, h);
+        if (place_opt) |place| {
+            if (!place.gpu_eligible) {
+                if (!self.pet_place_warned) {
+                    self.pet_place_warned = true;
+                    std.debug.print("zinc: pet placement ineligible for gpu path\n", .{});
+                }
+            } else {
+                self.pet_place_warned = false;
+            }
             if (place.gpu_eligible) {
                 const l = place.layer;
                 const p = l.pet.?;
@@ -900,6 +916,24 @@ pub const SubsurfaceDmabuf = struct {
                     @memcpy(mats_dst[i * 16 ..][0..16], &p.mvp[i]);
                     @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &p.nrm[i]);
                 }
+            }
+        } else {
+            // Placement null while a pet model+view exists: the descriptor
+            // stays zero and the worker skips the pet silently. Warn once
+            // per episode so the parent side is distinguishable in logs.
+            var has_pet: bool = false;
+            for (layers) |*l| {
+                if (l.pet) |p| {
+                    if (p.model != null and p.view != null) has_pet = true;
+                }
+            }
+            if (has_pet) {
+                if (!self.pet_place_warned) {
+                    self.pet_place_warned = true;
+                    std.debug.print("zinc: pet placement null despite model and view present\n", .{});
+                }
+            } else {
+                self.pet_place_warned = false;
             }
         }
 
