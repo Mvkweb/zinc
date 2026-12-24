@@ -15,7 +15,7 @@ A list of what zinc does.
 
 ## Clicks and interaction
 
-* **Smart text selection.** Double-click selects words, file paths, or URLs across wrapped lines. Triple-click selects the full line.
+* **Smart text selection.** Double-click selects words, file paths, or URLs across wrapped lines. Triple-click selects the full line. Holding a drag near the top or bottom edge auto-scrolls through history and accelerates the longer you hold, so a selection can span more than one screenful.
 * **Column selection.** Hold `Alt` and drag to select a rectangle: only the cells between the start and end columns are highlighted and copied on each row, never the whole line. `Alt` bypasses app mouse tracking, and pressing it mid-drag switches the active selection to rectangle mode. `Alt+double-click` / `Alt+triple-click` keep the word/line columns as a rectangle.
 * **Click to move.** Click on the current shell input line to move the editing cursor there. Dragging still selects text, and clicks elsewhere select as usual. Disable with `click-to-move = false`.
 * **Clickable links and paths.** `Ctrl + Click` opens URLs in your browser and files in your editor. `Ctrl + Click` on a folder runs `cd` into it. `Shift + Click` on a folder opens your file manager.
@@ -45,7 +45,8 @@ A list of what zinc does.
 
 ## Sessions
 
-* **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` to start in an explicit directory instead.
+* **Shared working directory.** When `session-inherit-cwd = true` is enabled in `~/.config/zinc/config`, a new window starts its shell in the directory of the last focused zinc window (from the shell's OSC 7 report or `/proc/<pid>/cwd`). Off by default. The handoff record lives in `$XDG_RUNTIME_DIR/zinc/cwd`, falling back to `~/.cache/zinc/cwd`; records from dead windows or removed directories are ignored. Pass `zinc --cwd /path` (or `-D /path`) to start in an explicit directory instead.
+* **Command-line options.** `zinc [OPTIONS...] command [ARGS...]` runs a command in the first tab instead of the shell (direct exec, no shell wrapping; the window exits when it does unless `-H`/`--hold`). `-t` sets the `TERM` value, `-T` the title, `-a`/`--class` the app ID, `-D`/`--cwd` the start directory. `-m` and `-F` start maximized or fullscreen, and `-W`/`-w` set the initial size in character cells or pixels. The `.desktop` file carries the `X-TerminalArg*` keys so xdg-terminal-exec file managers can launch commands here (`zinc -e micro`).
 
 ## Scrollback and reflow
 

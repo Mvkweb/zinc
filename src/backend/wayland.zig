@@ -152,6 +152,7 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io) !void {
 const config_mod = @import("../config.zig");
 const config_loader = @import("../config/loader.zig");
 const config_writer = @import("../config/writer.zig");
+const cli_mod = @import("../cli.zig");
 const context_mod = @import("../context.zig");
 const pty_mod = @import("../pty.zig");
 const input_kb = @import("../input/keyboard.zig");
@@ -168,6 +169,7 @@ const scrollbar_mod = @import("../render/scrollbar.zig");
 const placeholder_mod = @import("../gfx/placeholder.zig");
 const kitty_mod = @import("../gfx/kitty.zig");
 const indium_mod = @import("../gfx/indium.zig");
+const pet_mod = @import("../gfx/pet.zig");
 const pool_mod = @import("../gfx/image_pool.zig");
 const search_mod = @import("../term/search.zig");
 const filelink_mod = @import("../term/filelink.zig");
@@ -524,6 +526,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         trail_ms: u16 = cfg.cursor_trail_ms,
         smooth_scroll: bool = cfg.smooth_scroll,
         smooth_scroll_ms: u16 = cfg.smooth_scroll_ms,
+        /// Selection-drag edge autoscroll (selection-autoscroll, default on).
+        selection_autoscroll: bool = cfg.selection_autoscroll,
         /// Scrollback rows per wheel notch (runtime scroll-step orelse
         /// comptime default; touchpads scale proportionally off it).
         wheel_step: u32 = cfg.scroll_step,
@@ -720,6 +724,22 @@ pub fn App(comptime cfg: config_mod.Config) type {
         egl_sub: wl_egl_mod.SubsurfaceGl = .{},
         /// Directory inherited from the last active zinc window or set via --cwd.
         startup_cwd: ?[]const u8 = null,
+        /// `zinc command [ARGS...]`: argv for the first tab.
+        command: []const [:0]const u8 = &.{},
+        /// `-H/--hold`: keep the window after the last child exits.
+        hold: bool = false,
+        /// `-t/--term`: TERM value for spawned children.
+        term: ?[]const u8 = null,
+        /// `-T/--title`: initial window title.
+        title: ?[]const u8 = null,
+        /// `-a/--app-id`: Wayland application ID.
+        app_id: ?[]const u8 = null,
+        /// `-m`/`-F`: startup window state.
+        window_mode: cli_mod.WindowMode = .auto,
+        /// `-w/--window-size-pixels`: initial size in pixels.
+        window_size_pixels: ?cli_mod.PixelSize = null,
+        /// `-W/--window-size-chars`: initial size in character cells.
+        window_size_chars: ?cli_mod.PixelSize = null,
         shared_cwd: [4096:0]u8 = undefined,
         repeat_rate: i32 = 0,
         repeat_delay: i32 = 0,
@@ -911,7 +931,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         // -- lifecycle ------------------------------------------------------
 
-        pub fn open(gpa: std.mem.Allocator, io: std.Io, cli_cwd: ?[]const u8) (AppError || std.mem.Allocator.Error)!*Self {
+        pub fn open(gpa: std.mem.Allocator, io: std.Io, opts: *const cli_mod.Options) (AppError || std.mem.Allocator.Error)!*Self {
             comptime cfg.validate();
             P.linkAll();
 
@@ -964,6 +984,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.* = Self{
                 .gpa = gpa,
                 .io = io,
+                .command = opts.command,
+                .hold = opts.hold,
+                .term = opts.term,
+                .title = opts.title,
+                .app_id = opts.app_id,
+                .window_mode = opts.window_mode,
+                .window_size_pixels = opts.window_size_pixels,
+                .window_size_chars = opts.window_size_chars,
                 .ctx = &first_surf.ctx,
                 .ft_face = ft_face,
                 .atlas = atlas,
@@ -1000,14 +1028,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .trail_ms = runtime_cfg.cursor_trail_ms orelse cfg.cursor_trail_ms,
                 .smooth_scroll = runtime_cfg.smooth_scroll orelse cfg.smooth_scroll,
                 .smooth_scroll_ms = runtime_cfg.smooth_scroll_ms orelse cfg.smooth_scroll_ms,
+                .selection_autoscroll = runtime_cfg.selection_autoscroll orelse cfg.selection_autoscroll,
                 .wheel_step = runtime_cfg.scroll_step orelse cfg.scroll_step,
                 .dir_cd_mod = runtime_cfg.dir_cd_mod orelse cfg.dir_cd_mod,
                 .dir_open_mod = runtime_cfg.dir_open_mod orelse cfg.dir_open_mod,
             };
             self.ctx.blink_enabled = self.cursor_blink;
             self.ctx.base_cursor_style = self.cursor_style;
-            const init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
-            const init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
+            var init_cols: u16 = @intCast(@max(15, self.runtime_cfg.window_width orelse (cfg.window_width orelse cfg.cols)));
+            var init_rows: u16 = @intCast(@max(3, self.runtime_cfg.window_height orelse (cfg.window_height orelse cfg.rows)));
+            if (opts.window_size_chars) |cs| {
+                init_cols = @max(15, cs.w);
+                init_rows = @max(3, cs.h);
+            }
             if (init_cols != self.ctx.grid.cols or init_rows != self.ctx.grid.rows) {
                 self.ctx.resize(init_cols, init_rows);
             }
@@ -1236,8 +1269,23 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.dmabuf_sub.initGlobal(@ptrCast(reg), self.name_dmabuf, self.want_dmabuf_v);
             }
 
-            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_TITLE, @as([*:0]const u8, "zinc"));
-            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_APP_ID, @as([*:0]const u8, "io.github.mvkweb.zinc"));
+            var title_buf: [257:0]u8 = undefined;
+            const title_text = self.title orelse "zinc";
+            const title_len = @min(title_text.len, title_buf.len - 1);
+            @memcpy(title_buf[0..title_len], title_text[0..title_len]);
+            title_buf[title_len] = 0;
+            var app_id_buf: [257:0]u8 = undefined;
+            const app_id_text = self.app_id orelse "io.github.mvkweb.zinc";
+            const app_id_len = @min(app_id_text.len, app_id_buf.len - 1);
+            @memcpy(app_id_buf[0..app_id_len], app_id_text[0..app_id_len]);
+            app_id_buf[app_id_len] = 0;
+            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_TITLE, @as([*:0]const u8, @ptrCast(&title_buf)));
+            c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_APP_ID, @as([*:0]const u8, @ptrCast(&app_id_buf)));
+            switch (self.window_mode) {
+                .auto => {},
+                .maximized => c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_MAXIMIZED),
+                .fullscreen => c.wl_proxy_marshal(@ptrCast(tl), P.xdg_toplevel.SET_FULLSCREEN, @as(?*anyopaque, null)),
+            }
             self.updateMinSize();
             c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_COMMIT);
 
@@ -1406,12 +1454,17 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             // Default pixel size from font metrics until configure says otherwise.
             if (self.width == 0) {
-                const pad: i32 = @intCast(self.currentPadX());
-                const hh: i32 = @intCast(self.chromeHeight());
-                const want_w = @as(i32, self.ctx.grid.cols) * self.cell_w + 2 * pad;
-                const want_h = @as(i32, self.ctx.grid.rows) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
-                self.logical_w = @max(1, self.unscalePxCeil(want_w));
-                self.logical_h = @max(1, self.unscalePxCeil(want_h));
+                if (self.window_size_pixels) |ps| {
+                    self.logical_w = @intCast(ps.w);
+                    self.logical_h = @intCast(ps.h);
+                } else {
+                    const pad: i32 = @intCast(self.currentPadX());
+                    const hh: i32 = @intCast(self.chromeHeight());
+                    const want_w = @as(i32, self.ctx.grid.cols) * self.cell_w + 2 * pad;
+                    const want_h = @as(i32, self.ctx.grid.rows) * self.cell_h + 2 * @as(i32, @intCast(self.currentPadY())) + hh;
+                    self.logical_w = @max(1, self.unscalePxCeil(want_w));
+                    self.logical_h = @max(1, self.unscalePxCeil(want_h));
+                }
                 self.width = self.scalePx(self.logical_w);
                 self.height = self.scalePx(self.logical_h);
             }
@@ -1423,8 +1476,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ctx.cell_w_px = @intCast(@max(1, self.cell_w));
             self.ctx.cell_h_px = @intCast(@max(1, self.cell_h));
 
-            // Spawn the shell.
-            if (cli_cwd) |sc| {
+            // Spawn the shell (or the explicit command for the first tab).
+            if (opts.cwd) |sc| {
                 if (session_mod.validPath(sc) and session_mod.isDir(sc)) {
                     const n = @min(sc.len, self.shared_cwd.len - 1);
                     @memcpy(self.shared_cwd[0..n], sc[0..n]);
@@ -1435,21 +1488,34 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.startup_cwd = session_mod.read(&self.shared_cwd);
             }
 
-            const term = try gpa.dupeSentinel(u8, cfg.term_env, 0);
+            const term_value = self.term orelse cfg.term_env;
+            const term = try gpa.dupeSentinel(u8, term_value, 0);
             defer gpa.free(term);
             const pty_px = self.ptyPixels(self.ctx.grid.cols, self.ctx.grid.rows);
             const shell_override: ?[]const u8 = self.runtime_cfg.shell orelse (if (cfg.shell.len > 0) cfg.shell else null);
             const login_sh = self.runtime_cfg.login_shell orelse cfg.login_shell;
-            const child = pty_mod.spawnShell(
-                self.ctx.grid.cols,
-                self.ctx.grid.rows,
-                pty_px.w,
-                pty_px.h,
-                term,
-                shell_override,
-                login_sh,
-                self.startup_cwd,
-            ) catch return error.PtyFailed;
+            const child = if (opts.command.len > 0)
+                pty_mod.spawnCommand(
+                    gpa,
+                    self.ctx.grid.cols,
+                    self.ctx.grid.rows,
+                    pty_px.w,
+                    pty_px.h,
+                    term,
+                    opts.command,
+                    self.startup_cwd,
+                ) catch return error.PtyFailed
+            else
+                pty_mod.spawnShell(
+                    self.ctx.grid.cols,
+                    self.ctx.grid.rows,
+                    pty_px.w,
+                    pty_px.h,
+                    term,
+                    shell_override,
+                    login_sh,
+                    self.startup_cwd,
+                ) catch return error.PtyFailed;
             first_surf.pty_pid = child.pid;
             first_surf.pty_fd = child.fd;
             publishCwd(self.startup_cwd orelse self.curCwd());
@@ -2200,6 +2266,27 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             }
                         }
                     },
+                    .mesh => |m| {
+                        if (cfg.indium) {
+                            if (l.pet) |p| {
+                                if (p.model) |*model| {
+                                    self.ctx.indium.petEnsureMats(l);
+                                    const inside = m.x >= 0 and m.y >= 0 and m.w > 0 and m.h > 0 and
+                                        m.x + m.w <= @as(i32, @intCast(W)) and m.y + m.h <= @as(i32, @intCast(H));
+                                    if (inside and p.mvp.len == model.bones.len and p.nrm.len == model.bones.len) {
+                                        const need = @as(usize, @intCast(m.w)) * @as(usize, @intCast(m.h));
+                                        if (p.depth.len < need) {
+                                            if (p.depth.len > 0) self.gpa.free(p.depth);
+                                            p.depth = self.gpa.alloc(f32, need) catch &.{};
+                                        }
+                                        if (p.depth.len >= need) {
+                                            pet_mod.renderSoftware(model, p.mvp, p.nrm, l.bitmap, W, m.x, m.y, m.w, m.h, p.depth, .{ .accent_rgb = p.player.accent_rgb, .opacity = std.math.clamp(l.motion.opacity.value / 255.0, 0.0, 1.0) });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     .text => |t| {
                         const bytes = l.textSlice(t.text_off, t.text_len);
                         if (bytes.len == 0) continue;
@@ -2719,7 +2806,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (cfg.ime) {
                 const had_focus = self.ime.focused;
                 self.imeDisable();
-                self.ime_rect_sent = .{ std.math.minInt(i32), 0, 0, 0 };
                 if (had_focus) {
                     self.ime.focused = true;
                     self.imeEnable();
@@ -2784,7 +2870,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 }
             }
 
-            const term = self.gpa.dupeSentinel(u8, cfg.term_env, 0) catch {
+            const term_value = self.term orelse cfg.term_env;
+            const term = self.gpa.dupeSentinel(u8, term_value, 0) catch {
                 s.deinit(self.gpa);
                 return;
             };
@@ -2813,6 +2900,35 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 return;
             };
             self.enterTab(idx, true);
+        }
+
+        /// --hold: the child exited, but the window stays. Close the PTY,
+        /// reap the child and leave the tab (and its scrollback) on screen.
+        fn detachPty(self: *Self, s: *Surface) void {
+            if (s.pty_fd >= 0) {
+                // Drain output the child printed before exiting so fast
+                // commands (zinc -H -e echo hi) keep their final lines.
+                // The master fd is nonblocking; stop at EAGAIN/EOF/EIO.
+                var drain_buf: [16384]u8 = undefined;
+                var drains: usize = 0;
+                while (drains < 64) : (drains += 1) {
+                    var rrc = linux.read(s.pty_fd, &drain_buf, drain_buf.len);
+                    while (linux.errno(rrc) == .INTR) rrc = linux.read(s.pty_fd, &drain_buf, drain_buf.len);
+                    if (linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+                    // No short-read break: PTY masters return short chunks
+                    // (tty buffer sized) while more output is still queued.
+                    s.ctx.parse(drain_buf[0..rrc]);
+                }
+                _ = linux.close(s.pty_fd);
+                s.pty_fd = -1;
+            }
+            surface_mod.terminateChild(s.pty_pid);
+            s.pty_pid = 0;
+            s.pty_out_q.clearRetainingCapacity();
+            s.pty_out_off = 0;
+            s.activity = false;
+            s.ctx.parse("\r\n[process exited]\r\n");
+            self.needs_render = true;
         }
 
         /// Close a tab: reap its shell, free its context, and re-target the
@@ -4520,6 +4636,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.trail_ms = self.runtime_cfg.cursor_trail_ms orelse cfg.cursor_trail_ms;
             self.smooth_scroll = self.runtime_cfg.smooth_scroll orelse cfg.smooth_scroll;
             self.smooth_scroll_ms = self.runtime_cfg.smooth_scroll_ms orelse cfg.smooth_scroll_ms;
+            self.selection_autoscroll = self.runtime_cfg.selection_autoscroll orelse cfg.selection_autoscroll;
             self.wheel_step = self.runtime_cfg.scroll_step orelse cfg.scroll_step;
             self.dir_cd_mod = self.runtime_cfg.dir_cd_mod orelse cfg.dir_cd_mod;
             self.dir_open_mod = self.runtime_cfg.dir_open_mod orelse cfg.dir_open_mod;
@@ -4707,7 +4824,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const e = self.flow.viewEff(sb);
                 const top: u16 = @intCast(@min(sb - e, 65535));
                 const bottom: u16 = @intCast(@min(sb - e + self.ctx.grid.rows - 1, 65535));
-                if (self.sel.takeExtendRows(self.flow.shown_off, top, bottom)) self.needs_render = true;
+                if (self.sel.takeExtendRows(self.flow.shown_off, top, bottom)) {
+                    self.refreshWordLineDrag();
+                    self.needs_render = true;
+                }
             }
             // Overlay-change detection: selection/find/hover/copy/shape
             // toggles alter pixels without cell writes. Any change forces
@@ -4989,6 +5109,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (self.sbNeedsFrames(context_mod.nowMs())) {
                     poll_timeout = if (poll_timeout < 0) 33 else @min(poll_timeout, 33);
                 }
+                // Selection edge autoscroll: wake at 60Hz while a
+                // drag is parked in an edge zone, or the scroll
+                // stalls once the glide settles between rows. The
+                // fine cadence keeps the accelerated rate streaming
+                // instead of stepping in bursts.
+                if (cfg.selection and self.selEdgeActive()) {
+                    poll_timeout = if (poll_timeout < 0) 16 else @min(poll_timeout, 16);
+                }
                 const prc = linux.poll(fds.items.ptr, fds.items.len, poll_timeout);
                 if (linux.errno(prc) == .SUCCESS and (fds.items[0].revents & linux.POLL.IN) != 0) {
                     if (c.wl_display_read_events(self.display) < 0) {
@@ -5119,12 +5247,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     }
                 }
                 if (closed_n > 0) {
-                    var j = closed_n;
-                    while (j > 0) {
-                        j -= 1;
-                        self.closeTab(closed[j]);
+                    // --hold keeps the window alive after its only child
+                    // exits: drop the PTY but keep the tab and surface.
+                    if (self.hold and self.tabs.count() == 1 and closed_n == 1) {
+                        self.detachPty(self.activeSurface());
+                    } else {
+                        var j = closed_n;
+                        while (j > 0) {
+                            j -= 1;
+                            self.closeTab(closed[j]);
+                        }
+                        if (!self.running) break;
                     }
-                    if (!self.running) break;
                 }
                 if (self.config_fd >= 0 and (fds.items[config_idx].revents & linux.POLL.IN) != 0) {
                     self.drainConfigEvents();
@@ -5145,6 +5279,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 // latches and opacity lands (present() does both; the
                 // zero landing takes one last full clean).
                 if (self.sbNeedsFrames(context_mod.nowMs())) {
+                    self.needs_render = true;
+                }
+                // Edge autoscroll tick: scroll the viewport while a
+                // selection drag is parked in the top/bottom edge
+                // cell. Runs every iteration (not only mid-drag) so
+                // stale timing resets when the drag ends.
+                if (cfg.selection and self.selEdgeTick(context_mod.nowMs())) {
                     self.needs_render = true;
                 }
                 if (self.needs_render and self.configured and !self.frame_pending and !self.delayed_render.delayed) {
@@ -5244,9 +5385,32 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.ime.serial += 1;
         }
 
+        /// Protocol state is invalidated by enter/disable: the next batch
+        /// must resend surrounding text and the cursor rectangle even when
+        /// they compare equal to what was sent before focus was lost.
+        fn imeInvalidateSent(self: *Self) void {
+            self.ime.forgetSent();
+            self.ime_rect_sent = .{ std.math.minInt(i32), 0, 0, 0 };
+        }
+
+        /// Change-gated resync used after done(): fcitx5 acks every commit
+        /// with a forced done, so resending unchanged state loops forever
+        /// (#44). Sends only when surrounding text or the cursor rect
+        /// actually moved; the enable path uses imeSendState directly.
+        fn imeSyncState(self: *Self) void {
+            if (!cfg.ime or self.ti == null or !self.ime.focused) return;
+            var buf: [ime_mod.MAX_TEXT]u8 = undefined;
+            const s = ime_mod.surroundingText(&self.ctx.grid, self.ctx.cursor_col, self.ctx.cursor_row, &buf);
+            const r = self.imeRectNow();
+            if (self.ime.sentMatches(buf[0..s.cursor], buf[s.cursor..s.len]) and
+                std.mem.eql(i32, &r, &self.ime_rect_sent)) return;
+            self.imeSendState();
+        }
+
         fn imeEnable(self: *Self) void {
             if (!cfg.ime or self.ti == null or !self.ime.focused) return;
             self.ime.resetAll();
+            self.imeInvalidateSent();
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.ENABLE);
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.SET_CONTENT_TYPE, P.text_input.HINT_NONE, P.text_input.PURPOSE_TERMINAL);
             self.imeSendState();
@@ -5255,6 +5419,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn imeDisable(self: *Self) void {
             if (!cfg.ime or self.ti == null) return;
             self.ime.resetAll();
+            self.imeInvalidateSent();
             self.ime.focused = false;
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.DISABLE);
             c.wl_proxy_marshal(@ptrCast(self.ti), P.text_input.COMMIT);
@@ -5355,6 +5520,131 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const want = self.scrollbarVisible(now_ms);
             const tgt: u8 = if (want) scrollbar_mod.MAX_ALPHA else 0;
             return want != self.sb_show or self.sb_alpha != tgt;
+        }
+
+        // -- selection edge autoscroll ---------------------------------------
+        // Holding a selection drag in the top/bottom edge zone (the
+        // outer three rows) scrolls the viewport through history
+        // (up) or back toward live (down) while the drag continues,
+        // so a selection can span more than one screenful. Speed
+        // grows with depth into the zone and with hold time. The
+        // focus rides the painted viewport via takeExtendRows in
+        // present(), which keeps the highlight glued to the
+        // smooth-scroll glide.
+
+        /// Fractional pointer row relative to the grid top (cell 0
+        /// spans [0, 1); negative is above the grid). Raw pixels, not
+        /// the clamped ptrCell row, so pushing past the grid into
+        /// the padding speeds the scroll up.
+        fn ptrRowF(self: *Self) f32 {
+            const offs = self.cellOffsets();
+            const py: i32 = self.ptrPxY(self.ptr_sy);
+            const ch: f32 = @floatFromInt(@max(self.cell_h, 1));
+            return @as(f32, @floatFromInt(py - offs.y)) / ch;
+        }
+
+        /// Edge zone under the pointer for the live selection drag,
+        /// or null when no drag is parked in a zone the viewport can
+        /// serve. The pointer above the grid (negative row, including
+        /// the chrome strip) is the top past-grid zone, symmetric with
+        /// dragging below the window: during an active drag it belongs
+        /// to the selection, not the chrome hover handlers.
+        fn selEdgeAt(self: *Self) ?selection_mod.EdgeScroll {
+            if (!self.selection_autoscroll) return null;
+            if (!self.sel_drag or !self.sel.active or !self.sel.drag_moved) return null;
+            if (self.ctx.alt_active or self.ctx.mouse_mode != .off or self.copy_active or self.find_active) return null;
+            if (cfg.indium and self.menu.open) return null;
+            const rows = self.ctx.grid.rows;
+            if (rows == 0 or self.cell_h <= 0) return null;
+            return selection_mod.edgeScrollAt(self.ptrRowF(), rows);
+        }
+
+        /// True while a selection drag is parked in an edge zone with
+        /// scrollable history in that direction: the run loop then
+        /// wakes on a short timer and ticks the autoscroll.
+        fn selEdgeActive(self: *Self) bool {
+            const edge = self.selEdgeAt() orelse return false;
+            return if (edge.dir > 0)
+                self.ctx.grid.view_offset < self.ctx.grid.sb_len
+            else
+                self.ctx.grid.view_offset > 0;
+        }
+
+        /// Advance edge autoscroll by the elapsed time since the last
+        /// tick and scroll the viewport. Returns true when the
+        /// viewport moved.
+        fn selEdgeTick(self: *Self, now_ms: i64) bool {
+            if (!self.sel_drag or !self.sel.active) {
+                self.sel.resetEdge();
+                return false;
+            }
+            const edge = self.selEdgeAt() orelse {
+                self.sel.resetEdge();
+                return false;
+            };
+            const delta = self.sel.edgeTick(now_ms, edge, self.ctx.grid.view_offset < self.ctx.grid.sb_len, self.ctx.grid.view_offset > 0);
+            if (delta == 0) return false;
+            self.ctx.grid.scrollView(delta);
+            // Head-start the glide by half the stepped rows so the
+            // painted viewport starts moving in the next frame
+            // instead of waiting out the exponential chase from a
+            // standstill. The bound is the settled target, so this
+            // can never paint past the live view offset.
+            // takeExtendRows in present() consumes the advance.
+            const target: f32 = @floatFromInt(self.ctx.grid.view_offset);
+            const half: f32 = @as(f32, @floatFromInt(delta)) * 0.5;
+            if (delta > 0) {
+                self.flow.shown_off = @min(target, self.flow.shown_off + half);
+            } else {
+                self.flow.shown_off = @max(target, self.flow.shown_off + half);
+            }
+            self.clearHover(); // content moved under the cursor
+            if (cfg.scrollbar) self.sbBump();
+            self.needs_render = true;
+            return true;
+        }
+
+        /// Re-derive a word/line drag from the painted cell under the
+        /// pointer after a scroll extension: takeExtendRows shifts
+        /// only the focus row, so the span columns (and wrapped-line
+        /// boundaries) must come from the new edge row. Cell and
+        /// column modes keep their shifted focus, since the pointer
+        /// column already is the focus column there.
+        fn refreshWordLineDrag(self: *Self) void {
+            if (self.sel.mode != .word and self.sel.mode != .line) return;
+            const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+            const sb = self.ctx.grid.sb_len;
+            const erow = selection_mod.dragRowAt(cc.row, @min(self.ctx.grid.view_offset, sb), self.flow.viewEff(sb), self.ctx.grid.rows);
+            switch (self.sel.mode) {
+                .word => self.sel.updateWordDrag(&self.ctx.grid, cc.col, erow),
+                .line => self.sel.updateLineDrag(&self.ctx.grid, erow),
+                else => {},
+            }
+        }
+
+        /// Snap the drag focus to the live edge cell on release when
+        /// the pointer is still in the edge cell itself: the
+        /// smooth-scroll glide may still be travelling toward the
+        /// autoscrolled offset, and the released selection must
+        /// reach the row under the pointer in the settled view, not
+        /// stop at the last painted row. No-op anywhere else in the
+        /// wider zone, where the painted focus is already correct.
+        fn finishEdgeDrag(self: *Self) void {
+            if (self.sel.edge_dir == 0 or self.cell_h <= 0 or self.ctx.grid.rows == 0) return;
+            const py: i32 = self.ptrPxY(self.ptr_sy);
+            if (py < @as(i32, @intCast(self.chromeHeight()))) return;
+            const row_f = self.ptrRowF();
+            const edge = selection_mod.edgeScrollAt(row_f, self.ctx.grid.rows) orelse return;
+            if (edge.dir != self.sel.edge_dir) return;
+            const rows_f: f32 = @floatFromInt(self.ctx.grid.rows);
+            if (edge.dir > 0 and row_f >= 1.0) return;
+            if (edge.dir < 0 and row_f < rows_f - 1.0) return;
+            const cc = self.ptrCell(self.ptr_sx, self.ptr_sy);
+            switch (self.sel.mode) {
+                .cell, .column => self.sel.update(cc.col, @intCast(selection_mod.Selection.toAbs(&self.ctx.grid, cc.row))),
+                .word => self.sel.updateWordDrag(&self.ctx.grid, cc.col, cc.row),
+                .line => self.sel.updateLineDrag(&self.ctx.grid, cc.row),
+            }
         }
 
         // -- find (Ctrl+Shift+F bottom bar) -----------------------------------
@@ -7721,6 +8011,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                     if (delta != 0) self.sendClickMove(delta);
                                 }
                                 self.sel.clear();
+                                self.sel.resetEdge();
                             } else {
                                 // Release landed in another cell without a
                                 // motion conversion: select press..release.
@@ -7732,10 +8023,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                     self.copyPrimary();
                                 }
                             }
-                        } else if ((self.sel.mode == .cell or self.sel.mode == .column) and self.sel.anchor_col == self.sel.focus_col and self.sel.anchor_row == self.sel.focus_row) {
-                            self.sel.clear();
-                        } else if (self.sel.active) {
-                            self.copyPrimary();
+                        } else {
+                            self.finishEdgeDrag();
+                            self.sel.resetEdge();
+                            if ((self.sel.mode == .cell or self.sel.mode == .column) and self.sel.anchor_col == self.sel.focus_col and self.sel.anchor_row == self.sel.focus_row) {
+                                self.sel.clear();
+                            } else if (self.sel.active) {
+                                self.copyPrimary();
+                            }
                         }
                         self.needs_render = true;
                     }
@@ -8330,8 +8625,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 self.ctx.grid.markRowsDirty(self.ctx.cursor_row, self.ctx.cursor_row);
                 self.needs_render = true;
             }
-            // Refresh surrounding context for the IME's next batch.
-            self.imeSendState();
+            // Refresh surrounding context for the IME's next batch, but
+            // only when it changed: an unconditional resend loops forever
+            // against fcitx5, which acks every commit with a done (#44).
+            self.imeSyncState();
         }
 
         fn appOnKey(data: ?*anyopaque, kb: ?*P.Keyboard, serial: u32, time: u32, key: u32, key_state: u32) callconv(.c) void {

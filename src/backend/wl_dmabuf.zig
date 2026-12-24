@@ -15,6 +15,7 @@ const P = @import("wl_proto.zig");
 const gl_mod = @import("../render/gl.zig");
 const ipc = @import("../render/gpu_ipc.zig");
 const indium_mod = @import("../gfx/indium.zig");
+const pet_mod = @import("../gfx/pet.zig");
 const atlas_mod = @import("../font/atlas.zig");
 
 extern fn execvpe(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
@@ -86,6 +87,15 @@ pub const SubsurfaceDmabuf = struct {
 
     active: bool = false,
     unavailable: bool = false,
+    /// Set when the v4 default feedback sequence completes (onFeedbackDone).
+    /// The worker init message carries mods/dev_id from this feedback, so
+    /// ensureActive waits for it on v4 instead of racing the worker with an
+    /// empty modifier list.
+    feedback_done: bool = false,
+    /// Bounded worker retry: failFallback counts failures and latches
+    /// unavailable only at the cap, with a frame cooldown between tries.
+    fail_count: u8 = 0,
+    retry_cooldown: u32 = 0,
     sync_mode: bool = false,
     has_drawn: bool = false,
     in_flight: bool = false,
@@ -108,6 +118,9 @@ pub const SubsurfaceDmabuf = struct {
     atlas_synced_size: u16 = 0,
     color_synced_size: u16 = 0,
     frame_seq: u64 = 0,
+    pet_synced_version: u64 = 0,
+    pet_synced: bool = false,
+    pet_place_warned: bool = false,
 
     slots: [ipc.MAX_SLOTS]BufSlot = @splat(.{}),
     old_buffers: [ipc.MAX_SLOTS]?*P.Buffer = @splat(null),
@@ -273,6 +286,7 @@ pub const SubsurfaceDmabuf = struct {
 
     fn onFeedbackDone(data: ?*anyopaque, fb: ?*P.LinuxDmabufFeedback) callconv(.c) void {
         const self: *Self = @ptrCast(@alignCast(data orelse return));
+        self.feedback_done = true;
         self.unmapFormatTable();
         if (fb) |f| {
             c.wl_proxy_marshal(@ptrCast(f), P.linux_dmabuf.FEEDBACK_DESTROY);
@@ -327,10 +341,21 @@ pub const SubsurfaceDmabuf = struct {
     ) bool {
         if (self.active) return true;
         if (self.unavailable or w <= 0 or h <= 0) return false;
-        if (self.dmabuf == null) {
-            self.unavailable = true;
+        if (self.retry_cooldown > 0) {
+            self.retry_cooldown -= 1;
             return false;
         }
+        // Not bound yet is transient (registry roundtrip still in flight).
+        // Do not latch: the bind lands a moment later and the next frame
+        // retries. The compositor truly lacking dmabuf just returns false
+        // here every frame, which costs one null check.
+        if (self.dmabuf == null) return false;
+        // On v4 the worker init needs the completed feedback (dev_id and
+        // modifier table). Spawning earlier races it with an empty list.
+        // Gate on the live feedback object, not the version: if feedback
+        // creation failed there is no done event coming, and gating on
+        // version alone would stall on CPU forever.
+        if (self.feedback != null and !self.feedback_done) return false;
         const comp = compositor orelse return false;
         const subc = subcompositor orelse return false;
         const parent_surf = main_surface orelse return false;
@@ -525,6 +550,12 @@ pub const SubsurfaceDmabuf = struct {
         if (self.win_w != w or self.win_h != h) {
             self.win_w = w;
             self.win_h = h;
+            // Force a geometry/texture recopy on the first post-resize
+            // frame: a pre-resize upload frame can be silently dropped by
+            // the worker's gen check, which would otherwise desync the
+            // parent's optimistic pet_synced flag against the worker.
+            self.pet_synced = false;
+            self.pet_synced_version = 0;
             self.gen +%= 1;
             if (self.gen == 0) self.gen = 1;
             self.in_flight = false;
@@ -609,7 +640,16 @@ pub const SubsurfaceDmabuf = struct {
     }
 
     fn failFallback(self: *Self) void {
-        self.unavailable = true;
+        if (self.unavailable) return;
+        // Bounded retry instead of a permanent session-wide CPU fallback on
+        // one transient worker failure. Latches only at the cap.
+        self.fail_count +|= 1;
+        if (self.fail_count >= 3) {
+            self.unavailable = true;
+        } else {
+            self.retry_cooldown = 30;
+        }
+        std.debug.print("zinc: gpu worker failed ({d}/3), falling back to cpu rendering\n", .{self.fail_count});
         self.deactivate(null, null);
     }
 
@@ -665,6 +705,7 @@ pub const SubsurfaceDmabuf = struct {
                                 s.busy = true;
                                 if (!self.has_drawn) out.attached_first = true;
                                 self.has_drawn = true;
+                                self.fail_count = 0;
                             }
                         }
                     }
@@ -755,6 +796,147 @@ pub const SubsurfaceDmabuf = struct {
             @memcpy(shm_slice[ipc.INSTANCES_OFFSET .. ipc.INSTANCES_OFFSET + inst_bytes.len], inst_bytes);
         }
 
+        // 3D pet: pack geometry/textures on version change, matrices every
+        // frame. Single-pet GPU transports use the topmost pet layer.
+        var pet_generation: u64 = 0;
+        var pet_tex_count: u32 = 0;
+        var pet_vert_count: u32 = 0;
+        var pet_idx_count: u32 = 0;
+        var pet_part_count: u32 = 0;
+        var pet_bone_count: u32 = 0;
+        var pet_x: i32 = 0;
+        var pet_y: i32 = 0;
+        var pet_w: i32 = 0;
+        var pet_h: i32 = 0;
+        var pet_clip_x: i32 = 0;
+        var pet_clip_y: i32 = 0;
+        var pet_clip_w: i32 = 0;
+        var pet_clip_h: i32 = 0;
+        var pet_opacity: f32 = 1.0;
+        var pet_accent: u32 = 0;
+        var pet_tex_w: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        var pet_tex_h: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        var pet_tex_off: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        var pet_unlit: [ipc.PET_MAX_MATS]u32 = @splat(0);
+        const place_opt = indium_mod.petPlacement(layers, px, py, cw, ch, w, h);
+        if (place_opt) |place| {
+            if (!place.gpu_eligible) {
+                if (!self.pet_place_warned) {
+                    self.pet_place_warned = true;
+                    std.debug.print("zinc: pet placement ineligible for gpu path\n", .{});
+                }
+            } else {
+                self.pet_place_warned = false;
+            }
+            if (place.gpu_eligible) {
+                const l = place.layer;
+                const p = l.pet.?;
+                const model = &(p.model.?);
+                const bone_n = model.bones.len;
+                pet_generation = p.generation;
+                pet_vert_count = @intCast(model.verts.len);
+                pet_idx_count = @intCast(model.indices.len);
+                pet_part_count = @intCast(model.parts.len);
+                pet_bone_count = @intCast(bone_n);
+                pet_accent = p.player.accent_rgb;
+                // Descriptor is filled from the model EVERY frame
+                // (cheap scalar copies); only geometry/texture
+                // BYTES are version-gated below. The worker must
+                // never depend on cached descriptor state.
+                pet_tex_count = @intCast(@min(model.materials.len, ipc.PET_MAX_MATS));
+                var desc_off: usize = 0;
+                for (model.materials[0..pet_tex_count], 0..) |*m, mi| {
+                    pet_tex_w[mi] = m.tex_w;
+                    pet_tex_h[mi] = m.tex_h;
+                    pet_unlit[mi] = @intFromBool(m.unlit);
+                    if (m.tex_w == 0 or m.rgba.len == 0) {
+                        pet_tex_w[mi] = 0;
+                        pet_tex_h[mi] = 0;
+                        continue;
+                    }
+                    const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
+                    if (bytes > ipc.PET_TEX_BYTES - desc_off) {
+                        pet_tex_w[mi] = 0;
+                        pet_tex_h[mi] = 0;
+                        continue;
+                    }
+                    pet_tex_off[mi] = @intCast(desc_off);
+                    desc_off += bytes;
+                }
+
+                pet_x = place.view_x;
+                pet_y = place.view_y;
+                pet_w = place.view_w;
+                pet_h = place.view_h;
+                pet_clip_x = place.clip_x;
+                pet_clip_y = place.clip_y;
+                pet_clip_w = place.clip_w;
+                pet_clip_h = place.clip_h;
+                pet_opacity = place.opacity;
+
+                if (!self.pet_synced or self.pet_synced_version != pet_generation) {
+                    const geom = shm_slice[ipc.PET_GEOM_OFFSET .. ipc.PET_GEOM_OFFSET + ipc.PET_GEOM_BYTES];
+                    const idx_off = ipc.petGeomIndicesOffset(model.verts.len);
+                    const parts_off = ipc.petGeomPartsOffset(model.verts.len, model.indices.len);
+                    const mats_ok = parts_off + model.parts.len * @sizeOf(pet_mod.Part) <= geom.len;
+                    if (mats_ok and model.parts.len > 0) {
+                        @memcpy(geom[0 .. model.verts.len * @sizeOf(pet_mod.Vert)], std.mem.sliceAsBytes(model.verts));
+                        @memcpy(geom[idx_off..][0 .. model.indices.len * 4], std.mem.sliceAsBytes(model.indices));
+                        @memcpy(geom[parts_off..][0 .. model.parts.len * @sizeOf(pet_mod.Part)], std.mem.sliceAsBytes(model.parts));
+
+                        const tex_region = shm_slice[ipc.PET_TEX_OFFSET .. ipc.PET_TEX_OFFSET + ipc.PET_TEX_BYTES];
+                        var tex_off: usize = 0;
+                        const nmat = @min(model.materials.len, ipc.PET_MAX_MATS);
+                        pet_tex_count = @intCast(nmat);
+                        for (model.materials[0..nmat], 0..) |*m, mi| {
+                            pet_unlit[mi] = @intFromBool(m.unlit);
+                            if (m.tex_w == 0 or m.rgba.len == 0) continue;
+                            const bytes = @as(usize, m.tex_w) * m.tex_h * 4;
+                            if (bytes > tex_region.len - tex_off) continue;
+                            if (m.rgba.len < bytes) continue;
+                            // Direct reversed-row copy into SHM (no
+                            // temporary flipped allocation).
+                            const stride = @as(usize, m.tex_w) * 4;
+                            for (0..@as(usize, @intCast(m.tex_h))) |row| {
+                                const src_row = @as(usize, @intCast(m.tex_h - 1 - @as(u32, @intCast(row))));
+                                @memcpy(tex_region[tex_off + row * stride ..][0..stride], m.rgba[src_row * stride ..][0..stride]);
+                            }
+                            pet_tex_w[mi] = m.tex_w;
+                            pet_tex_h[mi] = m.tex_h;
+                            pet_tex_off[mi] = @intCast(tex_off);
+                            tex_off += bytes;
+                        }
+                        self.pet_synced_version = pet_generation;
+                        self.pet_synced = true;
+                    }
+                }
+
+                const mats_dst: [*]f32 = @ptrCast(@alignCast(shm_slice.ptr + ipc.PET_MATS_OFFSET));
+                for (0..bone_n) |i| {
+                    @memcpy(mats_dst[i * 16 ..][0..16], &p.mvp[i]);
+                    @memcpy(mats_dst[(bone_n + i) * 16 ..][0..16], &p.nrm[i]);
+                }
+            }
+        } else {
+            // Placement null while a pet model+view exists: the descriptor
+            // stays zero and the worker skips the pet silently. Warn once
+            // per episode so the parent side is distinguishable in logs.
+            var has_pet: bool = false;
+            for (layers) |*l| {
+                if (l.pet) |p| {
+                    if (p.model != null and p.view != null) has_pet = true;
+                }
+            }
+            if (has_pet) {
+                if (!self.pet_place_warned) {
+                    self.pet_place_warned = true;
+                    std.debug.print("zinc: pet placement null despite model and view present\n", .{});
+                }
+            } else {
+                self.pet_place_warned = false;
+            }
+        }
+
         self.frame_seq +%= 1;
         const msg = ipc.ParentMsg{
             .tag = .render,
@@ -768,6 +950,26 @@ pub const SubsurfaceDmabuf = struct {
             .instance_count = @intCast(inst_n),
             .gen = self.gen,
             .frame_seq = self.frame_seq,
+            .pet_generation = pet_generation,
+            .pet_tex_count = pet_tex_count,
+            .pet_vert_count = pet_vert_count,
+            .pet_idx_count = pet_idx_count,
+            .pet_part_count = pet_part_count,
+            .pet_bone_count = pet_bone_count,
+            .pet_x = pet_x,
+            .pet_y = pet_y,
+            .pet_w = pet_w,
+            .pet_h = pet_h,
+            .pet_clip_x = pet_clip_x,
+            .pet_clip_y = pet_clip_y,
+            .pet_clip_w = pet_clip_w,
+            .pet_clip_h = pet_clip_h,
+            .pet_opacity = pet_opacity,
+            .pet_accent = pet_accent,
+            .pet_tex_w = pet_tex_w,
+            .pet_tex_h = pet_tex_h,
+            .pet_tex_off = pet_tex_off,
+            .pet_unlit = pet_unlit,
         };
         ipc.sendMsg(self.sock_fd, std.mem.asBytes(&msg), &.{}) catch {
             self.failFallback();
@@ -840,6 +1042,8 @@ pub const SubsurfaceDmabuf = struct {
         self.in_flight = false;
         self.pending_render = false;
         self.atlas_synced_size = 0;
+        self.pet_synced_version = 0;
+        self.pet_synced = false;
     }
 
     pub fn deinit(self: *Self) void {

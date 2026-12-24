@@ -14,7 +14,7 @@ Keep in mind this is still experimental and you will surely find issues. If you 
 - **Kitty graphics**: inline image previews for `yazi`, `chafa`, etc.
 - **Adaptive TUI padding**: pads your shell, but drops to 0px edge-to-edge in full-screen apps (`nvim`, `btop`, `yazi`).
 - **Smart click**: `Ctrl+click` files to open in your editor, `Ctrl+click` folders to `cd`.
-- **Smart selection**: double-click words/URLs, triple-click lines, and `Alt+drag` for a rectangular column of text.
+- **Smart selection**: double-click words/URLs, triple-click lines, `Alt+drag` for a rectangular column of text, and drag near the top or bottom edge to auto-scroll through history with hold-to-accelerate speed.
 - **Click to move**: click the shell input line to place the editing cursor there. Dragging still selects text.
 - **Follows your cwd**: optionally start new windows in the last active zinc window's directory with `session-inherit-cwd = true`; `zinc --cwd /path` overrides it.
 - **Terminal tabs**: `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close, `Ctrl+Tab` cycle, `Alt+1..9` jump. New tabs inherit the active tab's cwd; the tab bar auto-hides with a single tab.
@@ -28,6 +28,8 @@ Full breakdown in [features.md](features.md).
 Indium (`zinc-gpu` + `indium/`) is the GPU overlay engine behind Zinc's `Esc` / `Ctrl+,` settings menu and custom overlays using the Zig SDK (`ESC _ I;... ESC \`).
 
 Normally `zinc` only uses CPU shared memory with no OpenGL driver loaded. When an overlay or the settings menu opens, it spawns `zinc-gpu` (DMA-BUF + GLES 3.0) on a Wayland subsurface and kills it again as soon as it closes. Falls back to `ZINC_INDIUM_EGL=1` or `ZINC_INDIUM_CPU=1` if needed.
+
+**flakefetch** (companion program, separate repo: https://github.com/Mvkweb/flakefetch) showcases the 3D side of Indium: run `flakefetch` inside Zinc for a fastfetch-style panel with a live animated 3D Blockbench pet floating beside it. Zinc's part is the server side — the `|M` mesh op, `ZPK1` pet upload decoding, vsync skeletal animation evaluation, and GLES/CPU rendering; the client program (loaders, layout, `--print`/`--shot` modes) lives in its own repo.
 
 <details>
 <summary><b>Default configuration (<code>~/.config/zinc/config</code>)</b></summary>
@@ -220,6 +222,32 @@ Run the binary:
 ```bash
 ./zig-out/bin/zinc
 ```
+
+## Command line
+
+Run a command instead of the shell:
+
+```bash
+zinc htop
+zinc --cwd /path -- some-command --flag
+```
+
+Common options:
+
+| Option | Meaning |
+| --- | --- |
+| `-t, --term=TERM` | Set the `TERM` environment value. |
+| `-T, --title=TITLE` | Set the initial window title. |
+| `-a, --app-id=ID` / `--class=ID` | Set the Wayland application ID. |
+| `-m, --maximized` / `-F, --fullscreen` | Start maximized or fullscreen. |
+| `-D, --working-directory=DIR` | Start in `DIR` (`--cwd` is an alias). |
+| `-e COMMAND [ARGS...]` | Run a command; everything after `-e` becomes its arguments. |
+| `-W, --window-size-chars=WxH` | Initial size in character cells. |
+| `-w, --window-size-pixels=WxH` | Initial size in pixels. |
+| `-H, --hold` | Keep the window open after the child exits. |
+| `-v, --version` / `-h, --help` | Print version or usage and exit. |
+
+A command is exec'd directly (no shell), so `zinc -e micro file.txt` works from file managers via the `X-TerminalArg*` keys in zinc's `.desktop` file (xdg-terminal-exec). Unsupported foot flags fail loudly instead of being ignored.
 
 To compile-check without installing or running anything:
 

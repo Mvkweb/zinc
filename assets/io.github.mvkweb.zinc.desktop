@@ -5,6 +5,13 @@ Name=Zinc
 GenericName=Terminal Emulator
 Comment=A terminal written in Zig
 Exec=zinc
+# xdg-terminal-exec: how tools like file managers launch commands here.
+# Spec recommends -- when bare positional commands are supported (they are).
+X-TerminalArgExec=--
+X-TerminalArgAppId=--app-id=
+X-TerminalArgTitle=--title=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--hold
 Icon=io.github.mvkweb.zinc
 Terminal=false
 Categories=System;TerminalEmulator;
