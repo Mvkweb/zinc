@@ -2573,6 +2573,107 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             if (self.hasContentBelowCursor()) return false;
             return true;
         }
+
+        fn rowWrapped(self: *const Self, row: u16) bool {
+            if (self.grid.cols == 0) return false;
+            return self.grid.atConst(self.grid.cols - 1, row).wrapped;
+        }
+
+        /// Last column holding a non-blank rune on a live row, or -1.
+        fn rowLastNonSpace(self: *const Self, row: u16) i32 {
+            var c: usize = self.grid.cols;
+            while (c > 0) {
+                c -= 1;
+                const cp = cellCp(self.grid.atConst(@intCast(c), row).rune);
+                if (cp != ' ' and cp != 0) return @intCast(c);
+            }
+            return -1;
+        }
+
+        /// Characters in [anchor, (row, col_excl)) along the live grid:
+        /// wide-char followers are skipped, wrapped rows count in full,
+        /// explicit line breaks count to the last non-blank cell plus one
+        /// for the newline itself. `cap_final` clamps a clicked padding
+        /// tail on a non-cursor row to that row's text end.
+        fn charIndexTo(self: *const Self, anchor_row: u16, anchor_col: u16, row: u16, col_excl: u32, cap_final: bool) i32 {
+            if (row < anchor_row) return 0;
+            var count: i32 = 0;
+            var r: u16 = anchor_row;
+            while (r <= row) : (r += 1) {
+                const start: i32 = if (r == anchor_row) anchor_col else 0;
+                var end: i32 = if (r == row) @intCast(col_excl) else self.grid.cols;
+                const is_final = r == row;
+                if (is_final) {
+                    if (cap_final and !self.rowWrapped(r)) {
+                        end = @min(end, @max(start, self.rowLastNonSpace(r) + 1));
+                    }
+                } else if (!self.rowWrapped(r)) {
+                    end = @min(end, @max(start, self.rowLastNonSpace(r) + 1));
+                }
+                if (end > start) {
+                    var prev_wide = false;
+                    var c: i32 = start;
+                    while (c < end and c < self.grid.cols) : (c += 1) {
+                        if (prev_wide) {
+                            prev_wide = false;
+                            continue;
+                        }
+                        const cp = cellCp(self.grid.atConst(@intCast(c), r).rune);
+                        count += 1;
+                        prev_wide = utf8_mod.isWide(cp);
+                    }
+                }
+                if (!is_final and !self.rowWrapped(r)) count += 1; // the newline char
+            }
+            return count;
+        }
+
+        /// Click-to-move: signed Left/Right count that takes the shell
+        /// editing cursor from its current cell to the insertion point
+        /// before the clicked cell, or null when the click is not on the
+        /// current input. The anchor is the OSC 133;B input start when the
+        /// shell reported one; without semantic prompts the live cursor
+        /// row itself is the input line and prompt characters left of both
+        /// positions cancel out of the delta. Only plain clicks on that
+        /// logical line qualify (see the pointer handler for the drag
+        /// fallback): alt-screen, mouse-reporting apps, a hidden cursor,
+        /// a scrolled-back viewport, and completion menus below the cursor
+        /// all keep the old selection behavior.
+        pub fn clickMoveDelta(self: *const Self, click_col: u16, click_row: u16) ?i32 {
+            if (self.alt_active or self.mouse_mode != .off or !self.show_cursor) return null;
+            if (self.grid.view_offset != 0 or self.grid.cols == 0 or self.grid.rows == 0) return null;
+            if (click_col >= self.grid.cols or click_row >= self.grid.rows) return null;
+            if (self.hasContentBelowCursor()) return null;
+
+            var anchor_row = self.cursor_row;
+            var anchor_col: u16 = 0;
+            var anchored = false;
+            if (self.seen_semantic_prompt) {
+                if (!self.in_prompt) return null;
+                if (self.prompt_input_row) |ir| {
+                    const ic = self.prompt_input_col orelse return null;
+                    if (ir >= self.grid.rows or ic >= self.grid.cols or ir > self.cursor_row) return null;
+                    anchor_row = ir;
+                    anchor_col = ic;
+                    anchored = true;
+                }
+            }
+            if (!anchored and self.rowLastNonSpace(self.cursor_row) < 0) return null;
+
+            var end_row = self.cursor_row;
+            while (end_row + 1 < self.grid.rows and self.rowWrapped(end_row)) end_row += 1;
+            if (click_row < anchor_row or click_row > end_row) return null;
+
+            const cursor_excl: u32 = self.cursor_col + (if (self.pending_wrap) @as(u32, 1) else 0);
+            const cursor_idx = self.charIndexTo(anchor_row, anchor_col, self.cursor_row, cursor_excl, false);
+            const cap_target = click_row != self.cursor_row and !self.rowWrapped(click_row);
+            var target_idx = self.charIndexTo(anchor_row, anchor_col, click_row, click_col, cap_target);
+            const end_excl: u32 = @intCast(@max(@as(i32, 0), self.rowLastNonSpace(end_row) + 1));
+            const end_from_text = self.charIndexTo(anchor_row, anchor_col, end_row, end_excl, false);
+            const end_idx = @max(end_from_text, cursor_idx);
+            target_idx = @min(target_idx, end_idx);
+            return target_idx - cursor_idx;
+        }
     };
 }
 
@@ -4138,6 +4239,83 @@ test "canOpenMenuOnBareEscape allows zsh prompt with keypad transmit mode" {
     // Alt-screen app (vim, less) still keeps Esc.
     ctx.parse("\x1b[?1049h");
     try std.testing.expect(!ctx.canOpenMenuOnBareEscape());
+}
+
+test "clickMoveDelta moves within the OSC 133 input line" {
+    var ctx = try Context(.{ .cols = 20, .rows = 4 }).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    ctx.parse("\x1b]133;A\x07$ \x1b]133;B\x07echo hi");
+    // "$ echo hi": input anchor col 2, cursor col 9 (7 input chars).
+    try std.testing.expectEqual(@as(?i32, -5), ctx.clickMoveDelta(4, 0));
+    try std.testing.expectEqual(@as(?i32, -7), ctx.clickMoveDelta(2, 0));
+    // Clicking the prompt itself clamps to the input start.
+    try std.testing.expectEqual(@as(?i32, -7), ctx.clickMoveDelta(0, 0));
+    // Clicking past the end clamps to the end (cursor already there).
+    try std.testing.expectEqual(@as(?i32, 0), ctx.clickMoveDelta(15, 0));
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(4, 1));
+
+    // Cursor mid-line: clicks both ways count from the live cursor.
+    ctx.parse("\x1b[D\x1b[D\x1b[D");
+    try std.testing.expectEqual(@as(?i32, -4), ctx.clickMoveDelta(2, 0));
+    try std.testing.expectEqual(@as(?i32, 3), ctx.clickMoveDelta(9, 0));
+
+    // Command running (133;C): no longer editing, clicks select again.
+    ctx.parse("\x1b]133;C\x07");
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(4, 0));
+}
+
+test "clickMoveDelta fallback without semantic prompts uses the cursor row" {
+    var ctx = try Context(.{ .cols = 20, .rows = 4 }).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // Blank line with no prompt text: not an input line.
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(0, 0));
+
+    ctx.parse("$ echo");
+    try std.testing.expectEqual(@as(?i32, -3), ctx.clickMoveDelta(3, 0));
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 1));
+
+    // Mouse-reporting and alt-screen apps own their clicks.
+    ctx.parse("\x1b[?1000h");
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 0));
+    ctx.parse("\x1b[?1000l\x1b[?1049h");
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 0));
+}
+
+test "clickMoveDelta counts wrapped rows and wide followers" {
+    var ctx = try Context(.{ .cols = 10, .rows = 4 }).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    ctx.parse("\x1b]133;A\x07> \x1b]133;B\x07abcdefghijklm");
+    // Row 0 holds input cols 2..9, row 1 holds the rest; cursor row 1 col 5.
+    try std.testing.expect(ctx.rowWrapped(0));
+    try std.testing.expectEqual(@as(?i32, -11), ctx.clickMoveDelta(4, 0));
+    try std.testing.expectEqual(@as(?i32, -5), ctx.clickMoveDelta(0, 1));
+
+    var wide = try Context(.{ .cols = 20, .rows = 4 }).init(std.testing.allocator);
+    defer wide.deinit();
+    wide.parse("\x1b]133;A\x07$ \x1b]133;B\x07a\xe4\xb8\xadb");
+    // a(2) wide lead(3) follower(4) b(5), cursor 6: 3 input chars.
+    try std.testing.expectEqual(@as(?i32, -2), wide.clickMoveDelta(3, 0));
+    try std.testing.expectEqual(@as(?i32, -1), wide.clickMoveDelta(5, 0));
+}
+
+test "clickMoveDelta counts explicit line breaks and bails under menus" {
+    var ctx = try Context(.{ .cols = 20, .rows = 6 }).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    ctx.parse("\x1b]133;A\x07$ \x1b]133;B\x07ab\r\ncd");
+    // Buffer "ab\ncd": 5 chars, cursor after d on row 1.
+    try std.testing.expectEqual(@as(?i32, -4), ctx.clickMoveDelta(3, 0));
+    // Padding past "ab" on row 0 clamps to that line's text end.
+    try std.testing.expectEqual(@as(?i32, -3), ctx.clickMoveDelta(9, 0));
+    try std.testing.expectEqual(@as(?i32, -2), ctx.clickMoveDelta(0, 1));
+
+    // Completion menu below the cursor: arrows belong to the menu.
+    ctx.parse("\x1b[s\r\n! (command)\x1b[u");
+    try std.testing.expect(ctx.hasContentBelowCursor());
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 1));
 }
 
 test "focus tracking reports exact CSI I and CSI O sequences" {

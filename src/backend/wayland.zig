@@ -456,6 +456,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         cursor_blink: bool = cfg.cursor_blink,
         cursor_thick_px: f32 = cfg.cursor_thick_px,
         selection_single_cell: bool = cfg.selection_single_cell,
+        click_to_move: bool = cfg.click_to_move,
 
         display: ?*c.wl_display = null,
         registry: ?*WlRegistry = null,
@@ -478,6 +479,12 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// app itself isn't tracking the mouse (mouse_mode == .off).
         sel: selection_mod.Selection = .{},
         sel_drag: bool = false,
+        /// Plain press on the shell input line, held until release: a
+        /// still press moves the editing cursor, a drag converts to a
+        /// text selection anchored at the press cell.
+        clickmove_pending: bool = false,
+        clickmove_col: u16 = 0,
+        clickmove_row: u16 = 0,
         /// In-terminal find (Ctrl+Shift+F bottom bar). Query edits rebuild
         /// matches; the viewport jumps per current match; Esc restores scroll.
         find_active: bool = false,
@@ -984,6 +991,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 .cursor_blink = runtime_cfg.cursor_blink orelse cfg.cursor_blink,
                 .cursor_thick_px = runtime_cfg.cursor_thick_px orelse cfg.cursor_thick_px,
                 .selection_single_cell = runtime_cfg.selection_single_cell orelse cfg.selection_single_cell,
+                .click_to_move = runtime_cfg.click_to_move orelse cfg.click_to_move,
                 .find_numbers = runtime_cfg.find_match_numbers orelse cfg.find_match_numbers,
                 .find_num_scale = runtime_cfg.find_number_scale orelse cfg.find_number_scale,
                 .glide = runtime_cfg.cursor_glide orelse cfg.cursor_glide,
@@ -4503,6 +4511,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             self.cursor_thick_px = self.runtime_cfg.cursor_thick_px orelse cfg.cursor_thick_px;
             self.selection_single_cell = self.runtime_cfg.selection_single_cell orelse cfg.selection_single_cell;
+            self.click_to_move = self.runtime_cfg.click_to_move orelse cfg.click_to_move;
             self.find_numbers = self.runtime_cfg.find_match_numbers orelse cfg.find_match_numbers;
             self.find_num_scale = self.runtime_cfg.find_number_scale orelse cfg.find_number_scale;
             self.glide = self.runtime_cfg.cursor_glide orelse cfg.cursor_glide;
@@ -7106,6 +7115,29 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.sendToPty(seq);
         }
 
+        /// Click-to-move: repeat plain Left/Right arrows (DECCKM-aware,
+        /// like the keyboard path) so the shell line editor walks its
+        /// cursor to the clicked cell, clamped by the editor itself.
+        fn sendClickMove(self: *Self, delta: i32) void {
+            if (delta == 0) return;
+            const key: input_kb.Key = if (delta > 0) .right else .left;
+            var remaining: usize = @intCast(@abs(delta));
+            var chunk: [384]u8 = undefined;
+            var used: usize = 0;
+            var tmp: [8]u8 = undefined;
+            while (remaining > 0) {
+                const seq = input_kb.encode(key, .{}, false, self.ctx.decckm, &tmp);
+                if (used + seq.len > chunk.len) {
+                    self.sendToPty(chunk[0..used]);
+                    used = 0;
+                }
+                @memcpy(chunk[used..][0..seq.len], seq);
+                used += seq.len;
+                remaining -= 1;
+            }
+            if (used > 0) self.sendToPty(chunk[0..used]);
+        }
+
         /// Clear held mouse button tracking and emit SGR/normal release reports
         /// for any pressed buttons when active mode supports release reporting.
         fn releaseAllMouseButtons(self: *Self, col: u16, row: u16) void {
@@ -7146,6 +7178,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // rather than strand the capture (re-enter starts clean).
             self.sb_dragging = false;
             self.sel_drag = false;
+            self.clickmove_pending = false;
             self.mouse_axis_pending = 0;
             // Mouse-aware apps need button-up on surface leave (except in
             // X10 compatibility mode, which has no release report).
@@ -7324,6 +7357,17 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 return;
             }
             self.last_mouse_cell = null;
+            // A click-to-move press that drags into another cell becomes
+            // a plain text selection anchored at the press cell.
+            if (self.clickmove_pending) {
+                const pc = self.ptrCell(sx, sy);
+                if (pc.col != self.clickmove_col or pc.row != self.clickmove_row) {
+                    self.clickmove_pending = false;
+                    self.sel.begin(self.clickmove_col, @intCast(selection_mod.Selection.toAbs(&self.ctx.grid, self.clickmove_row)));
+                    self.sel_drag = true;
+                    self.sel.beginExtend(self.flow.shown_off);
+                }
+            }
             if (self.sel_drag) {
                 const cc = self.ptrCell(sx, sy);
                 // Ride the painted viewport: during a glide the live
@@ -7628,6 +7672,29 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             }
                         }
 
+                        // Click-to-move: a plain single press on the shell
+                        // input line waits for the release. Still presses
+                        // move the editing cursor; motion into another
+                        // cell converts to drag selection (motion handler).
+                        // Double/triple-clicks keep word/line selection.
+                        if (state == 1 and self.click_to_move and self.click_count == 1 and
+                            !mods.ctrl and !mods.alt and !mods.shift and !mods.super and
+                            !self.find_active and self.ctx.mouse_mode == .off and
+                            !self.ctx.alt_active and self.ctx.grid.view_offset == 0 and
+                            self.ime.preedit_len == 0)
+                        {
+                            if (self.ctx.clickMoveDelta(cc.col, cc.row)) |delta| {
+                                if (delta != 0) {
+                                    self.clickmove_pending = true;
+                                    self.clickmove_col = cc.col;
+                                    self.clickmove_row = cc.row;
+                                    self.sel.clear();
+                                    self.needs_render = true;
+                                    return;
+                                }
+                            }
+                        }
+
                         switch (self.click_count) {
                             2 => {
                                 const span = selection_mod.findWordSpan(&self.ctx.grid, cc.col, cc.row);
@@ -7647,7 +7714,25 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         self.needs_render = true;
                     } else {
                         self.sel_drag = false;
-                        if ((self.sel.mode == .cell or self.sel.mode == .column) and self.sel.anchor_col == self.sel.focus_col and self.sel.anchor_row == self.sel.focus_row) {
+                        if (self.clickmove_pending) {
+                            self.clickmove_pending = false;
+                            if (cc.col == self.clickmove_col and cc.row == self.clickmove_row) {
+                                if (self.ctx.clickMoveDelta(cc.col, cc.row)) |delta| {
+                                    if (delta != 0) self.sendClickMove(delta);
+                                }
+                                self.sel.clear();
+                            } else {
+                                // Release landed in another cell without a
+                                // motion conversion: select press..release.
+                                self.sel.begin(self.clickmove_col, @intCast(selection_mod.Selection.toAbs(&self.ctx.grid, self.clickmove_row)));
+                                self.sel.update(cc.col, @intCast(selection_mod.Selection.toAbs(&self.ctx.grid, cc.row)));
+                                if (!self.selection_single_cell and self.sel.isSingleCell()) {
+                                    self.sel.clear();
+                                } else if (self.sel.active) {
+                                    self.copyPrimary();
+                                }
+                            }
+                        } else if ((self.sel.mode == .cell or self.sel.mode == .column) and self.sel.anchor_col == self.sel.focus_col and self.sel.anchor_row == self.sel.focus_row) {
                             self.sel.clear();
                         } else if (self.sel.active) {
                             self.copyPrimary();

@@ -15,6 +15,7 @@ Keep in mind this is still experimental and you will surely find issues. If you 
 - **Adaptive TUI padding**: pads your shell, but drops to 0px edge-to-edge in full-screen apps (`nvim`, `btop`, `yazi`).
 - **Smart click**: `Ctrl+click` files to open in your editor, `Ctrl+click` folders to `cd`.
 - **Smart selection**: double-click words/URLs, triple-click lines, and `Alt+drag` for a rectangular column of text.
+- **Click to move**: click the shell input line to place the editing cursor there. Dragging still selects text.
 - **Follows your cwd**: optionally start new windows in the last active zinc window's directory with `session-inherit-cwd = true`; `zinc --cwd /path` overrides it.
 - **Terminal tabs**: `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close, `Ctrl+Tab` cycle, `Alt+1..9` jump. New tabs inherit the active tab's cwd; the tab bar auto-hides with a single tab.
 - **Settings GUI**: press `Esc` on an empty prompt (or `Ctrl+,` anywhere) to change settings live.
@@ -139,6 +140,9 @@ scroll-step = 5
 # Selection
 # Set to true to show a 1-cell highlight on a single click before dragging.
 selection-single-cell = false
+# Click on the current shell input line to move the editing cursor
+# there. Dragging still selects text; clicks elsewhere select as usual.
+click-to-move = true
 
 # Search bar (Ctrl+Shift+F)
 # Show match index numbers on screen.

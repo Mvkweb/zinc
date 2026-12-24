@@ -38,6 +38,7 @@ pub const RuntimeConfig = struct {
     cursor_blink: ?bool = null,
     cursor_thick_px: ?f32 = null,
     selection_single_cell: ?bool = null,
+    click_to_move: ?bool = null,
     cursor_glide: ?bool = null,
     cursor_glide_ms: ?u16 = null,
     cursor_overshoot: ?f32 = null,
@@ -278,6 +279,8 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             } else |_| {}
         } else if (std.ascii.eqlIgnoreCase(key, "selection-single-cell") or std.ascii.eqlIgnoreCase(key, "selection_single_cell")) {
             if (parseBool(val)) |b| cfg.selection_single_cell = b;
+        } else if (std.ascii.eqlIgnoreCase(key, "click-to-move") or std.ascii.eqlIgnoreCase(key, "click_to_move")) {
+            if (parseBool(val)) |b| cfg.click_to_move = b;
         } else if (std.ascii.eqlIgnoreCase(key, "cursor-glide") or std.ascii.eqlIgnoreCase(key, "cursor_glide")) {
             if (parseBool(val)) |b| cfg.cursor_glide = b;
         } else if (std.ascii.eqlIgnoreCase(key, "cursor-glide-ms") or std.ascii.eqlIgnoreCase(key, "cursor_glide_ms")) {
@@ -668,4 +671,15 @@ test "parse session-inherit-cwd" {
 
     parse("session-inherit-cwd = false\n", &cfg, std.testing.allocator);
     try std.testing.expectEqual(@as(?bool, false), cfg.session_inherit_cwd);
+}
+
+test "parse click-to-move" {
+    var cfg = RuntimeConfig{};
+    defer cfg.deinit(std.testing.allocator);
+
+    parse("click-to-move = false\n", &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?bool, false), cfg.click_to_move);
+
+    parse("click_to_move = yes\n", &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?bool, true), cfg.click_to_move);
 }
