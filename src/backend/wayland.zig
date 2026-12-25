@@ -807,12 +807,12 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn currentPadX(self: *const Self) u32 {
-            const raw: i32 = @intCast(if (self.ctx.alt_active) self.alt_pad_x else self.pad_x);
+            const raw: i32 = @intCast(if (self.activeSurface().usesAltPadding()) self.alt_pad_x else self.pad_x);
             return @intCast(self.scalePx(raw));
         }
 
         fn currentPadY(self: *const Self) u32 {
-            const raw: i32 = @intCast(if (self.ctx.alt_active) self.alt_pad_y else self.pad_y);
+            const raw: i32 = @intCast(if (self.activeSurface().usesAltPadding()) self.alt_pad_y else self.pad_y);
             return @intCast(self.scalePx(raw));
         }
 
@@ -827,7 +827,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
 
         // -- tabs / chrome geometry ------------------------------------------
 
-        fn activeSurface(self: *Self) *Surface {
+        fn activeSurface(self: *const Self) *Surface {
             return self.tabs.activeItem().?;
         }
 
@@ -876,9 +876,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         /// Cell grid dimensions for a tab given its own alt-screen padding.
-        fn gridDimsFor(self: *const Self, ctx: *const context_mod.Context(cfg)) struct { cols: u16, rows: u16 } {
-            const raw_px: i32 = @intCast(if (ctx.alt_active) self.alt_pad_x else self.pad_x);
-            const raw_py: i32 = @intCast(if (ctx.alt_active) self.alt_pad_y else self.pad_y);
+        fn gridDimsFor(self: *const Self, s: *const Surface) struct { cols: u16, rows: u16 } {
+            const raw_px: i32 = @intCast(if (s.usesAltPadding()) self.alt_pad_x else self.pad_x);
+            const raw_py: i32 = @intCast(if (s.usesAltPadding()) self.alt_pad_y else self.pad_y);
             const pad_x: i32 = self.scalePx(raw_px);
             const pad_y: i32 = self.scalePx(raw_py);
             const hh: i32 = @intCast(self.chromeHeight());
@@ -887,19 +887,31 @@ pub fn App(comptime cfg: config_mod.Config) type {
             return .{ .cols = cols, .rows = rows };
         }
 
+        // Allow for a 100 ms resize debounce plus time to repaint the viewport.
+        const alt_padding_delay_ms = 250;
+
+        fn resizeTab(self: *Self, s: *Surface, now_ms: i64) void {
+            if (now_ms >= s.normal_padding_until_ms) s.normal_padding_until_ms = 0;
+            const d = self.gridDimsFor(s);
+            if (d.cols == s.ctx.grid.cols and d.rows == s.ctx.grid.rows) return;
+            s.ctx.resize(d.cols, d.rows);
+            if (s.pty_fd >= 0) {
+                // Inline TUIs can borrow the alternate screen until a resize
+                // settles. Changing padding on that switch sends SIGWINCH
+                // again, restarting the same redraw on every return.
+                if (!s.usesAltPadding() and (self.pad_x != self.alt_pad_x or self.pad_y != self.alt_pad_y)) {
+                    s.normal_padding_until_ms = now_ms + alt_padding_delay_ms;
+                }
+                const px = self.ptyPixels(d.cols, d.rows);
+                pty_mod.resizePty(s.pty_fd, d.cols, d.rows, px.w, px.h);
+            }
+            s.ctx.grid.markAllDirty();
+        }
+
         /// Resize every tab to the shared window (each with its own alt
         /// padding). Background TUIs stay correctly sized (Ghostty parity).
         fn resizeAllTabs(self: *Self) void {
-            for (self.tabs.items.items) |s| {
-                const d = self.gridDimsFor(&s.ctx);
-                if (d.cols == s.ctx.grid.cols and d.rows == s.ctx.grid.rows) continue;
-                s.ctx.resize(d.cols, d.rows);
-                if (s.pty_fd >= 0) {
-                    const px = self.ptyPixels(d.cols, d.rows);
-                    pty_mod.resizePty(s.pty_fd, d.cols, d.rows, px.w, px.h);
-                }
-                s.ctx.grid.markAllDirty();
-            }
+            for (self.tabs.items.items) |s| self.resizeTab(s, context_mod.nowMs());
         }
 
         /// Swap the window-shared interaction state between the App's live
@@ -2847,7 +2859,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.themeCtx(&s.ctx);
             s.ctx.cell_w_px = @intCast(@max(1, self.cell_w));
             s.ctx.cell_h_px = @intCast(@max(1, self.cell_h));
-            const dims = self.gridDimsFor(&s.ctx);
+            const dims = self.gridDimsFor(s);
             s.ctx.resize(dims.cols, dims.rows);
 
             var cwd_buf: [4096:0]u8 = undefined;
@@ -4492,16 +4504,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Find matches reference the other screen's rows; close out.
             if (cfg.find and self.find_active) self.closeFind();
             if (cfg.copy_mode and self.copy_active) self.exitCopyMode();
-            // Active tab only: its padding flipped with the alt screen.
-            const d = self.gridDimsFor(self.ctx);
-            if (d.cols != self.ctx.grid.cols or d.rows != self.ctx.grid.rows) {
-                self.ctx.resize(d.cols, d.rows);
-                const s = self.activeSurface();
-                if (s.pty_fd >= 0) {
-                    const pty_px = self.ptyPixels(d.cols, d.rows);
-                    pty_mod.resizePty(s.pty_fd, d.cols, d.rows, pty_px.w, pty_px.h);
-                }
-            }
+            self.resizeTab(self.activeSurface(), context_mod.nowMs());
             self.needs_render = true;
         }
 
@@ -5085,12 +5088,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 // !frame_pending), and hidden windows may withhold it for
                 // good — a fallback timer just spins at 60Hz.
                 if (self.needs_render and !self.frame_pending and !self.delayed_render.delayed) poll_timeout = 0;
-                if (self.resize_settle_ms > 0) {
+                // A persistent alternate screen gets its own padding even
+                // if the child goes idle. Window resizes already refit it.
+                const resize_deadline = if (self.resize_settle_ms > 0)
+                    self.resize_settle_ms
+                else
+                    self.activeSurface().altPaddingDeadline();
+                if (resize_deadline > 0) {
                     const now = context_mod.nowMs();
-                    if (now >= self.resize_settle_ms) {
+                    if (now >= resize_deadline) {
                         poll_timeout = 0;
                     } else {
-                        const rem: i32 = @intCast(self.resize_settle_ms - now);
+                        const rem: i32 = @intCast(resize_deadline - now);
                         poll_timeout = if (poll_timeout < 0) rem else @min(poll_timeout, rem);
                     }
                 }
@@ -5222,6 +5231,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         if (closed_n < closed.len) {
                             closed[closed_n] = i;
                             closed_n += 1;
+                        }
+                    }
+                    // Drain any queued alternate-screen exit before applying padding.
+                    const padding_deadline = s.altPaddingDeadline();
+                    if (i == self.tabs.active and self.resize_settle_ms == 0 and padding_deadline > 0) {
+                        const now = context_mod.nowMs();
+                        if (now >= padding_deadline) {
+                            self.resizeTab(s, now);
+                            s.ctx.grid.markAllDirty();
+                            self.needs_render = true;
                         }
                     }
                 }
@@ -8768,6 +8787,57 @@ test "shm buffer resize" {
     try b.resize(std.testing.allocator, 16, 16);
     defer b.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 256), b.pixels.len);
+}
+
+test "a temporary alternate screen after SIGWINCH keeps the primary grid size" {
+    const gpa = std.testing.allocator;
+    const s = try surface_mod.Surface(config_mod.full).init(gpa);
+    defer s.deinit(gpa);
+    const fd = linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    s.pty_fd = @intCast(fd);
+    var app = App(config_mod.full){
+        .gpa = gpa,
+        .io = std.testing.io,
+        .ctx = &s.ctx,
+        .ft_face = undefined,
+        .atlas = undefined,
+        .glyphs = .init(gpa),
+        .width = 1000,
+        .height = 700,
+        .cell_w = 10,
+        .cell_h = 20,
+        .ascent = 15,
+    };
+    _ = try app.tabs.add(gpa, s);
+    defer app.tabs.deinit(gpa);
+
+    app.resizeTab(s, 1000);
+    var primary: pty_mod.Winsize = undefined;
+    try std.testing.expectEqual(0, linux.ioctl(s.pty_fd, linux.T.IOCGWINSZ, @intFromPtr(&primary)));
+    s.ctx.parse("\x1b[?1049h");
+    app.resizeTab(s, 1010);
+    var current: pty_mod.Winsize = undefined;
+    try std.testing.expectEqual(0, linux.ioctl(s.pty_fd, linux.T.IOCGWINSZ, @intFromPtr(&current)));
+    try std.testing.expectEqual(primary, current);
+    try std.testing.expectEqual(app.pad_x, app.currentPadX());
+    try std.testing.expectEqual(app.pad_y, app.currentPadY());
+    try std.testing.expect(s.altPaddingDeadline() > 1110);
+    s.ctx.parse("\x1b[?1049l");
+    app.resizeTab(s, 1110);
+    try std.testing.expectEqual(@as(i64, 0), s.altPaddingDeadline());
+    try std.testing.expectEqual(primary.ws_col, s.ctx.grid.cols);
+    try std.testing.expectEqual(primary.ws_row, s.ctx.grid.rows);
+
+    // A lasting switch still gets edge-to-edge padding once the timer fires.
+    s.ctx.parse("\x1b[?1049h");
+    app.resizeTab(s, 1120);
+    app.resizeTab(s, s.altPaddingDeadline());
+    try std.testing.expectEqual(0, linux.ioctl(s.pty_fd, linux.T.IOCGWINSZ, @intFromPtr(&current)));
+    try std.testing.expectEqual(@as(u16, 100), current.ws_col);
+    try std.testing.expectEqual(@as(u16, 35), current.ws_row);
+    try std.testing.expectEqual(app.alt_pad_x, app.currentPadX());
+    try std.testing.expectEqual(@as(i64, 0), s.altPaddingDeadline());
 }
 
 test "dnd uri-list formatting" {
