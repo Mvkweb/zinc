@@ -186,9 +186,9 @@ pub const Config = struct {
     selection: bool = true,
     /// If false (default), single click does not display a 1-cell highlight until dragged.
     selection_single_cell: bool = false,
-    /// Plain click on the current shell input line moves the editing
+    /// Opt-in: plain click on an OSC 133 shell input line moves the editing
     /// cursor there. Dragging still selects text.
-    click_to_move: bool = true,
+    click_to_move: bool = false,
     kitty_keyboard: bool = true,
     hyperlinks: bool = true,
     hyperlinks_init_cap: u16 = 16,

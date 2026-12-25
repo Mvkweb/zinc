@@ -141,9 +141,9 @@ pub const DEFAULT_CONFIG_TEMPLATE =
     \\# Selection
     \\# Set to true to show a 1-cell highlight on a single click before dragging.
     \\selection-single-cell = false
-    \\# Click on the current shell input line to move the editing cursor
+    \\# Opt-in: click on an OSC 133 shell input line to move the editing cursor
     \\# there. Dragging still selects text; clicks elsewhere select as usual.
-    \\click-to-move = true
+    \\click-to-move = false
     \\# Dragging a selection near the top/bottom edge scrolls through
     \\# history. Set to false to disable edge autoscroll.
     \\selection-autoscroll = true
@@ -325,7 +325,7 @@ test "default template parses valid config" {
     try std.testing.expectEqual(@as(?bool, true), cfg.cursor_blink);
     try std.testing.expectEqual(@as(?f32, 1.5), cfg.cursor_thick_px);
     try std.testing.expectEqual(@as(?bool, false), cfg.selection_single_cell);
-    try std.testing.expectEqual(@as(?bool, true), cfg.click_to_move);
+    try std.testing.expectEqual(@as(?bool, false), cfg.click_to_move);
     try std.testing.expectEqual(@as(?bool, true), cfg.cursor_glide);
     try std.testing.expectEqual(@as(?u16, 60), cfg.cursor_glide_ms);
     try std.testing.expectEqual(@as(?f32, 1.0), cfg.cursor_overshoot);

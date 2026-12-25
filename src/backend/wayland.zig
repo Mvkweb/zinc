@@ -4502,6 +4502,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (cfg.selection and self.sel.active) {
                 self.sel.clear();
             }
+            self.clickmove_pending = false;
             // A screen switch invalidates parked hover state: without this
             // the old link span repaints under Ctrl on the new screen
             // (e.g. open nano via Ctrl+click, spam Ctrl, stale underline).
@@ -7433,13 +7434,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// cursor to the clicked cell, clamped by the editor itself.
         fn sendClickMove(self: *Self, delta: i32) void {
             if (delta == 0) return;
+            const max_click_move: usize = 512;
             const key: input_kb.Key = if (delta > 0) .right else .left;
-            var remaining: usize = @intCast(@abs(delta));
+            var tmp: [8]u8 = undefined;
+            const seq = input_kb.encode(key, .{}, false, self.ctx.decckm, &tmp);
+            if (seq.len == 0) return;
+            var remaining: usize = @min(@as(usize, @intCast(@abs(delta))), max_click_move);
             var chunk: [384]u8 = undefined;
             var used: usize = 0;
-            var tmp: [8]u8 = undefined;
             while (remaining > 0) {
-                const seq = input_kb.encode(key, .{}, false, self.ctx.decckm, &tmp);
                 if (used + seq.len > chunk.len) {
                     self.sendToPty(chunk[0..used]);
                     used = 0;
@@ -7985,12 +7988,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             }
                         }
 
-                        // Click-to-move: a plain single press on the shell
-                        // input line waits for the release. Still presses
-                        // move the editing cursor; motion into another
-                        // cell converts to drag selection (motion handler).
+                        // Click-to-move: a plain single press on an OSC 133
+                        // shell input line waits for the release. Still
+                        // presses move the editing cursor; motion into
+                        // another cell converts to drag selection.
                         // Double/triple-clicks keep word/line selection.
                         if (state == 1 and self.click_to_move and self.click_count == 1 and
+                            self.ctx.focused and !self.activeSurface().hasRunningCommand() and
                             !mods.ctrl and !mods.alt and !mods.shift and !mods.super and
                             !self.find_active and self.ctx.mouse_mode == .off and
                             !self.ctx.alt_active and self.ctx.grid.view_offset == 0 and
@@ -8030,12 +8034,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                         if (self.clickmove_pending) {
                             self.clickmove_pending = false;
                             if (cc.col == self.clickmove_col and cc.row == self.clickmove_row) {
-                                if (self.ctx.clickMoveDelta(cc.col, cc.row)) |delta| {
-                                    if (delta != 0) self.sendClickMove(delta);
+                                if (!self.activeSurface().hasRunningCommand()) {
+                                    if (self.ctx.clickMoveDelta(cc.col, cc.row)) |delta| {
+                                        if (delta != 0) self.sendClickMove(delta);
+                                    }
                                 }
                                 self.sel.clear();
                                 self.sel.resetEdge();
-                            } else {
+                            } else if (!self.ctx.alt_active and self.ctx.mouse_mode == .off) {
                                 // Release landed in another cell without a
                                 // motion conversion: select press..release.
                                 self.sel.begin(self.clickmove_col, @intCast(selection_mod.Selection.toAbs(&self.ctx.grid, self.clickmove_row)));

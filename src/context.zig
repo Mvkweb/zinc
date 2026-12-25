@@ -2634,35 +2634,22 @@ pub fn Context(comptime cfg: config_mod.Config) type {
 
         /// Click-to-move: signed Left/Right count that takes the shell
         /// editing cursor from its current cell to the insertion point
-        /// before the clicked cell, or null when the click is not on the
-        /// current input. The anchor is the OSC 133;B input start when the
-        /// shell reported one; without semantic prompts the live cursor
-        /// row itself is the input line and prompt characters left of both
-        /// positions cancel out of the delta. Only plain clicks on that
-        /// logical line qualify (see the pointer handler for the drag
-        /// fallback): alt-screen, mouse-reporting apps, a hidden cursor,
-        /// a scrolled-back viewport, and completion menus below the cursor
-        /// all keep the old selection behavior.
+        /// before the clicked cell, or null when the click is not on an
+        /// OSC 133 (`133;B`) shell input line. Requires semantic prompt
+        /// integration so clicks never inject synthetic arrows into
+        /// running commands, REPLs, or unintegrated shells. Alt-screen,
+        /// mouse-reporting apps, hidden cursor, scrolled viewport, and
+        /// completion menus below the cursor all keep selection behavior.
         pub fn clickMoveDelta(self: *const Self, click_col: u16, click_row: u16) ?i32 {
             if (self.alt_active or self.mouse_mode != .off or !self.show_cursor) return null;
             if (self.grid.view_offset != 0 or self.grid.cols == 0 or self.grid.rows == 0) return null;
             if (click_col >= self.grid.cols or click_row >= self.grid.rows) return null;
             if (self.hasContentBelowCursor()) return null;
 
-            var anchor_row = self.cursor_row;
-            var anchor_col: u16 = 0;
-            var anchored = false;
-            if (self.seen_semantic_prompt) {
-                if (!self.in_prompt) return null;
-                if (self.prompt_input_row) |ir| {
-                    const ic = self.prompt_input_col orelse return null;
-                    if (ir >= self.grid.rows or ic >= self.grid.cols or ir > self.cursor_row) return null;
-                    anchor_row = ir;
-                    anchor_col = ic;
-                    anchored = true;
-                }
-            }
-            if (!anchored and self.rowLastNonSpace(self.cursor_row) < 0) return null;
+            if (!self.seen_semantic_prompt or !self.in_prompt) return null;
+            const anchor_row = self.prompt_input_row orelse return null;
+            const anchor_col = self.prompt_input_col orelse return null;
+            if (anchor_row >= self.grid.rows or anchor_col >= self.grid.cols or anchor_row > self.cursor_row) return null;
 
             var end_row = self.cursor_row;
             while (end_row + 1 < self.grid.rows and self.rowWrapped(end_row)) end_row += 1;
@@ -4286,22 +4273,26 @@ test "clickMoveDelta moves within the OSC 133 input line" {
     try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(4, 0));
 }
 
-test "clickMoveDelta fallback without semantic prompts uses the cursor row" {
+test "clickMoveDelta requires OSC 133 input anchor and respects modes" {
     var ctx = try Context(.{ .cols = 20, .rows = 4 }).init(std.testing.allocator);
     defer ctx.deinit();
 
-    // Blank line with no prompt text: not an input line.
+    // Without OSC 133 marks, never inject arrow keys on plain clicks.
     try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(0, 0));
-
     ctx.parse("$ echo");
-    try std.testing.expectEqual(@as(?i32, -3), ctx.clickMoveDelta(3, 0));
-    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 1));
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 0));
 
-    // Mouse-reporting and alt-screen apps own their clicks.
+    // After 133;A before 133;B, prompt_input_row is null: must return null.
+    ctx.parse("\r\n\x1b]133;A\x07$ ");
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(0, 1));
+
+    // After 133;B, mouse-reporting and alt-screen apps still own their clicks.
+    ctx.parse("\x1b]133;B\x07echo");
+    try std.testing.expectEqual(@as(?i32, -3), ctx.clickMoveDelta(3, 1));
     ctx.parse("\x1b[?1000h");
-    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 0));
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 1));
     ctx.parse("\x1b[?1000l\x1b[?1049h");
-    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 0));
+    try std.testing.expectEqual(@as(?i32, null), ctx.clickMoveDelta(3, 1));
 }
 
 test "clickMoveDelta counts wrapped rows and wide followers" {
