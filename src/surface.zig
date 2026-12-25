@@ -31,6 +31,9 @@ pub const FindVis = struct {
 pub const UiState = struct {
     sel: selection_mod.Selection = .{},
     sel_drag: bool = false,
+    clickmove_pending: bool = false,
+    clickmove_col: u16 = 0,
+    clickmove_row: u16 = 0,
     find_active: bool = false,
     find_query: [256]u8 = undefined,
     find_qlen: usize = 0,
@@ -75,15 +78,15 @@ pub const UiState = struct {
 /// comptime name list so the swap is one inline-for, never hand-maintained
 /// per-field copies that can drift.
 pub const ui_fields = .{
-    "sel",             "sel_drag",         "find_active",      "find_query",
-    "find_qlen",       "find_matches",     "find_idx",         "find_saved_off",
-    "find_vis",        "find_vis_n",       "copy_active",      "copy_arow",
-    "copy_acol",       "copy_anchor_arow", "copy_anchor_acol", "copy_selecting",
-    "hover_col",       "hover_row",        "hover_c0",         "hover_c1",
-    "hover_active",    "hover_uri",        "hover_is_file",    "proc_cwd_buf",
-    "sb_dragging",     "sb_active_ms",     "sb_show",          "sb_alpha",
-    "sb_last_ms",      "sb_hover",         "axis_accum",       "flow",
-    "indium_hover_id",
+    "sel",              "sel_drag",         "clickmove_pending", "clickmove_col",
+    "clickmove_row",    "find_active",      "find_query",        "find_qlen",
+    "find_matches",     "find_idx",         "find_saved_off",    "find_vis",
+    "find_vis_n",       "copy_active",      "copy_arow",         "copy_acol",
+    "copy_anchor_arow", "copy_anchor_acol", "copy_selecting",    "hover_col",
+    "hover_row",        "hover_c0",         "hover_c1",          "hover_active",
+    "hover_uri",        "hover_is_file",    "proc_cwd_buf",      "sb_dragging",
+    "sb_active_ms",     "sb_show",          "sb_alpha",          "sb_last_ms",
+    "sb_hover",         "axis_accum",       "flow",              "indium_hover_id",
 };
 
 pub fn Surface(comptime cfg: config_mod.Config) type {
