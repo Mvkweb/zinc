@@ -1023,6 +1023,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (runtime_cfg.bg) |color| first_surf.ctx.setBaseBg(color);
             if (runtime_cfg.fg) |color| first_surf.ctx.setBaseFg(color);
             if (runtime_cfg.cursor_color) |color| first_surf.ctx.setBaseCursor(color);
+            if (runtime_cfg.cursor_text_color) |color| first_surf.ctx.setBaseCursorText(color);
             for (runtime_cfg.palette, 0..) |entry, i| {
                 if (entry) |color| first_surf.ctx.setBasePalette(@intCast(i), color);
             }
@@ -2687,6 +2688,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     } else if (std.mem.eql(u8, cw.key, "cursor-color")) {
                         self.ctx.setBaseCursor(self.menu.snap.cursor_color);
                         self.ctx.grid.markAllDirty();
+                    } else if (std.mem.eql(u8, cw.key, "cursor-text-color")) {
+                        self.ctx.setBaseCursorText(self.menu.snap.cursor_text_color);
+                        self.ctx.grid.markAllDirty();
                     }
                     config_writer.applyEdits(self.gpa, &.{.{ .key = cw.key, .value = cw.value() }}) catch {};
                     if (self.config_fd < 0) self.reloadConfig();
@@ -2822,6 +2826,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (self.runtime_cfg.bg) |color| ctx.setBaseBg(color);
             if (self.runtime_cfg.fg) |color| ctx.setBaseFg(color);
             if (self.runtime_cfg.cursor_color) |color| ctx.setBaseCursor(color);
+            if (self.runtime_cfg.cursor_text_color) |color| ctx.setBaseCursorText(color);
             for (self.runtime_cfg.palette, 0..) |entry, i| {
                 if (entry) |color| ctx.setBasePalette(@intCast(i), color);
             }
@@ -4416,11 +4421,52 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 const chu: i32 = ch;
                 const t: i32 = @max(1, @as(i32, @intFromFloat(@ceil(self.cursor_thick_px * self.scaleFactor()))));
                 const tgtx: i32 = @as(i32, self.ctx.cursor_col) * cw;
+                const tgty: i32 = @as(i32, self.ctx.cursor_row) * ch;
                 const sdx: i32 = @min(cw, @as(i32, @intFromFloat(@round(@abs(@as(f32, @floatFromInt(tgtx - gp.x)) / 2.0)))));
                 const sx0: i32 = if (tgtx < gp.x) -sdx else 0;
                 if (self.ctx.focused) {
                     switch (self.ctx.decscusr_style orelse self.cursor_style) {
-                        .block => software.fillRect(self.pool_pixels, W, H, @intCast(@max(0, ccx + sx0)), @intCast(@max(0, ccy)), @intCast(cwu + sdx), @intCast(chu), cur, &dmg),
+                        .block => {
+                            software.fillRect(self.pool_pixels, W, H, @intCast(@max(0, ccx + sx0)), @intCast(@max(0, ccy)), @intCast(cwu + sdx), @intCast(chu), cur, &dmg);
+                            // Re-draw the character underneath the focused block cursor
+                            // in cursor_text_color so the active cell stays readable.
+                            if (sdx == 0 and gp.x == tgtx and gp.y == tgty and ccx >= 0 and ccy >= 0) {
+                                if (self.ctx.grid.viewCellAt(self.ctx.cursor_col, self.ctx.cursor_row, eff)) |cell| {
+                                    const cp = cellCp(cell.rune);
+                                    if (!cell.attr.invisible and cp != ' ' and cp != 0 and cp != placeholder_mod.PLACEHOLDER) {
+                                        const ctfg = 0xFF000000 | (self.ctx.cursor_text_color & 0xFFFFFF);
+                                        const cx: u32 = @intCast(ccx);
+                                        const cy: u32 = @intCast(ccy);
+                                        const style: ft_mod.Style = if (cell.attr.bold and cell.attr.italic)
+                                            .bold_italic
+                                        else if (cell.attr.bold)
+                                            .bold
+                                        else if (cell.attr.italic)
+                                            .italic
+                                        else
+                                            .regular;
+                                        if (box_drawing.isBlockElement(cp)) {
+                                            _ = box_drawing.draw(self.pool_pixels, W, H, cx, cy, cw, ch, cp, ctfg, &dmg);
+                                        } else if (self.glyphFor(cp, style)) |g| {
+                                            if ((g.w == 0 or g.h == 0) and box_drawing.isBoxDrawingOrBlock(cp)) {
+                                                _ = box_drawing.draw(self.pool_pixels, W, H, cx, cy, cw, ch, cp, ctfg, &dmg);
+                                            } else {
+                                                self.blitCellGlyph(g, cx, cy, ctfg, W, H, &dmg);
+                                            }
+                                        } else if (box_drawing.isBoxDrawingOrBlock(cp)) {
+                                            _ = box_drawing.draw(self.pool_pixels, W, H, cx, cy, cw, ch, cp, ctfg, &dmg);
+                                        }
+                                        var ci: u8 = 0;
+                                        while (ci < cell.combining_count) : (ci += 1) {
+                                            const ccp = cellCp(cell.combining[ci]);
+                                            if (self.glyphFor(ccp, style)) |g| {
+                                                self.blitCellGlyph(g, cx, cy, ctfg, W, H, &dmg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         .bar => software.fillRect(self.pool_pixels, W, H, @intCast(@max(0, ccx + sx0)), @intCast(@max(0, ccy)), @intCast(@min(t, cwu) + sdx), @intCast(chu), cur, &dmg),
                         .underline => software.fillRect(self.pool_pixels, W, H, @intCast(@max(0, ccx + sx0)), @intCast(@max(0, ccy + chu - t)), @intCast(cwu + sdx), @intCast(t), cur, &dmg),
                     }
@@ -4652,6 +4698,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
             if (old.cursor_color != next.cursor_color) {
                 ctx.setBaseCursor(next.cursor_color orelse def.cursor);
+                changed = true;
+            }
+            if (old.cursor_text_color != next.cursor_text_color) {
+                ctx.setBaseCursorText(next.cursor_text_color orelse def.cursor_text);
                 changed = true;
             }
             for (old.palette, next.palette, 0..) |o, n, i| {
@@ -9236,4 +9286,80 @@ test "output scale precedence and logical/physical conversion" {
     try std.testing.expectEqual(@as(i32, 1500), scalePxVal(1000, 180));
     try std.testing.expectEqual(@as(i32, 1920), unscalePxCeilVal(3840, 240));
     try std.testing.expectEqual(@as(i32, 100), fixedToPxVal(50 * 256, 240));
+}
+
+test "focused block cursor renders cell glyph in cursor_text_color" {
+    const gpa = std.testing.allocator;
+    const s = try surface_mod.Surface(config_mod.full).init(gpa);
+    defer s.deinit(gpa);
+    const face = ft_mod.Face.init(gpa, std.testing.io, 18, "", "", "") catch return error.SkipZigTest;
+    const atlas = try atlas_mod.Atlas.init(gpa, 256);
+
+    const cw: i32 = @max(1, face.cell_w);
+    const ch: i32 = @max(1, face.cell_h);
+    const W: usize = @intCast(cw * 10);
+    const H: usize = @intCast(ch * 3);
+    const pixels = try gpa.alloc(u32, W * H);
+    defer gpa.free(pixels);
+    @memset(pixels, 0);
+
+    s.ctx.resize(10, 3);
+    s.ctx.focused = true;
+    s.ctx.setBaseBg(0x0B0F11);
+    s.ctx.setBaseFg(0xDCDCCC);
+    s.ctx.setBaseCursor(0xDCDCCC);
+    s.ctx.setBaseCursorText(0x112233);
+    s.ctx.parse("eee\x1b[D"); // cursor on 3rd 'e' at col 2, row 0
+
+    var app = App(config_mod.full){
+        .gpa = gpa,
+        .io = std.testing.io,
+        .ctx = &s.ctx,
+        .ft_face = face,
+        .atlas = atlas,
+        .glyphs = .init(gpa),
+        .pool_pixels = pixels,
+        .width = @intCast(W),
+        .height = @intCast(H),
+        .pad_x = 0,
+        .pad_y = 0,
+        .cell_w = cw,
+        .cell_h = ch,
+        .ascent = face.ascent,
+        .cursor_style = .block,
+        .cursor_blink = false,
+        .glide = false,
+        .bg_opacity = 0xFF,
+    };
+    defer app.ft_face.deinit();
+    defer app.atlas.deinit(gpa);
+    defer app.glyphs.deinit();
+    _ = try app.tabs.add(gpa, s);
+    defer app.tabs.deinit(gpa);
+
+    app.flow.step(0, s.ctx.cursor_col, s.ctx.cursor_row, 0, true, true, cw, ch, false, 0, 0, 0, false, 0);
+    _ = app.renderCells();
+
+    // Inspect pixels inside cursor cell (col 2, row 0).
+    const x0: usize = @intCast(2 * cw);
+    const x1: usize = @intCast(3 * cw);
+    const y1: usize = @intCast(ch);
+    var fill_px: usize = 0;
+    var text_px: usize = 0;
+    for (0..y1) |yy| {
+        for (x0..x1) |xx| {
+            const p = pixels[yy * W + xx] & 0xFFFFFF;
+            if (p == 0xDCDCCC) {
+                fill_px += 1;
+            } else {
+                const r = (p >> 16) & 0xFF;
+                const g = (p >> 8) & 0xFF;
+                const b = p & 0xFF;
+                // Glyph pixels blended toward cursor_text_color (0x112233) are much darker than 0xDCDCCC.
+                if (r < 0x80 and g < 0x80 and b < 0x90) text_px += 1;
+            }
+        }
+    }
+    try std.testing.expect(fill_px > 0);
+    try std.testing.expect(text_px > 0);
 }

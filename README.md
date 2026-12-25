@@ -90,6 +90,7 @@ foreground = #dcdccc
 selection-background = #dcdccc
 selection-foreground = #0b0f11
 cursor-color = #dcdccc
+cursor-text-color = #0b0f11
 link-color = #8cd0d3
 
 # Color palette (hex format: #RRGGBB). Unset entries keep the

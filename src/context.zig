@@ -107,6 +107,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         fg: u32 = cfg.fg,
         bg: u32 = cfg.bg,
         cursor_color: u32 = cfg.cursor_color,
+        cursor_text_color: u32 = cfg.cursor_text_color,
         /// Configured colors (built-in defaults + config file). OSC 104/
         /// 110/111/112 and RIS restore the live colors from here. Never
         /// read on the render path.
@@ -208,6 +209,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 .fg = cfg.fg,
                 .bg = cfg.bg,
                 .cursor_color = cfg.cursor_color,
+                .cursor_text_color = cfg.cursor_text_color,
                 .scroll_bot = cfg.rows - 1,
                 .blink_last_ms = nowMs(),
             };
@@ -1480,6 +1482,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 },
                 .reset_cursor => {
                     self.cursor_color = self.base.cursor;
+                    self.cursor_text_color = self.base.cursor_text;
                     self.grid.markAllDirty();
                 },
                 .hyperlink => {
@@ -2129,6 +2132,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             fg: u32 = cfg.fg,
             bg: u32 = cfg.bg,
             cursor: u32 = cfg.cursor_color,
+            cursor_text: u32 = cfg.cursor_text_color,
 
             pub const default: Theme = .{ .palette = blk: {
                 @setEvalBranchQuota(10_000);
@@ -2163,6 +2167,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.cursor_color = c;
         }
 
+        pub fn setBaseCursorText(self: *Self, c: u32) void {
+            self.base.cursor_text = c;
+            self.cursor_text_color = c;
+        }
+
         /// Replace the configured theme and drop every app override
         /// (Restore Defaults).
         pub fn setTheme(self: *Self, theme: Theme) void {
@@ -2176,6 +2185,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.fg = self.base.fg;
             self.bg = self.base.bg;
             self.cursor_color = self.base.cursor;
+            self.cursor_text_color = self.base.cursor_text;
             self.grid.markAllDirty();
         }
 

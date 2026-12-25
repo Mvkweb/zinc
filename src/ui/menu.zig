@@ -121,6 +121,7 @@ const SettingId = enum {
     col_sel_bg,
     col_sel_fg,
     col_cursor,
+    col_cursor_text,
     col_link,
     // Cursor
     cursor_style,
@@ -191,6 +192,7 @@ const LOOK_ROWS = [_]SettingRowDef{
     .{ .id = .col_sel_bg, .title = "Selection Background", .desc = "Highlighted selection backdrop", .kind = .color },
     .{ .id = .col_sel_fg, .title = "Selection Foreground", .desc = "Highlighted selection text", .kind = .color },
     .{ .id = .col_cursor, .title = "Cursor Color", .desc = "Active cursor block / beam color", .kind = .color },
+    .{ .id = .col_cursor_text, .title = "Cursor Text Color", .desc = "Character color under a focused block cursor", .kind = .color },
     .{ .id = .col_link, .title = "Link Color", .desc = "Hyperlink underline accent", .kind = .color },
 };
 
@@ -433,6 +435,7 @@ pub const SettingsSnapshot = struct {
     selection_bg: u32 = 0xDCDCCC,
     selection_fg: u32 = 0x0B0F11,
     cursor_color: u32 = 0xDCDCCC,
+    cursor_text_color: u32 = 0x0B0F11,
     link_color: u32 = 0x8CD0D3,
 
     cursor_style: config_mod.CursorStyle = .bar,
@@ -488,6 +491,7 @@ pub const SettingsSnapshot = struct {
             .selection_bg = rc.selection_bg orelse base.selection_bg,
             .selection_fg = rc.selection_fg orelse base.selection_fg,
             .cursor_color = rc.cursor_color orelse base.cursor_color,
+            .cursor_text_color = rc.cursor_text_color orelse base.cursor_text_color,
             .link_color = rc.link_color orelse base.link_color,
             .cursor_style = rc.cursor_style orelse base.cursor_style,
             .cursor_blink = rc.cursor_blink orelse base.cursor_blink,
@@ -1102,6 +1106,7 @@ pub const Menu = struct {
             .col_sel_bg => "selection-background",
             .col_sel_fg => "selection-foreground",
             .col_cursor => "cursor-color",
+            .col_cursor_text => "cursor-text-color",
             .col_link => "link-color",
             .cursor_style => "cursor-style",
             .cursor_blink => "cursor-blink",
@@ -1391,6 +1396,7 @@ pub const Menu = struct {
             .col_sel_bg => self.snap.selection_bg,
             .col_sel_fg => self.snap.selection_fg,
             .col_cursor => self.snap.cursor_color,
+            .col_cursor_text => self.snap.cursor_text_color,
             .col_link => self.snap.link_color,
             else => 0,
         };
@@ -1403,6 +1409,7 @@ pub const Menu = struct {
             .col_sel_bg => self.snap.selection_bg = c,
             .col_sel_fg => self.snap.selection_fg = c,
             .col_cursor => self.snap.cursor_color = c,
+            .col_cursor_text => self.snap.cursor_text_color = c,
             .col_link => self.snap.link_color = c,
             else => {},
         }
@@ -1415,6 +1422,7 @@ pub const Menu = struct {
             .col_sel_bg => 0xDCDCCC,
             .col_sel_fg => 0x0B0F11,
             .col_cursor => 0xDCDCCC,
+            .col_cursor_text => 0x0B0F11,
             .col_link => 0x8CD0D3,
             else => 0xFFFFFF,
         };

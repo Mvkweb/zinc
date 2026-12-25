@@ -29,6 +29,7 @@ pub const RuntimeConfig = struct {
     selection_bg: ?u32 = null,
     selection_fg: ?u32 = null,
     cursor_color: ?u32 = null,
+    cursor_text_color: ?u32 = null,
     link_color: ?u32 = null,
     /// Palette overrides for all 256 indexed colors (0-7 regular, 8-15
     /// bright, 16-255 extended). null keeps the built-in default.
@@ -260,6 +261,20 @@ pub fn parse(content: []const u8, cfg: *RuntimeConfig, gpa: std.mem.Allocator) v
             if (parseColor(val)) |c| cfg.selection_fg = c;
         } else if (std.ascii.eqlIgnoreCase(key, "cursor-color") or std.ascii.eqlIgnoreCase(key, "cursor_color")) {
             if (parseColor(val)) |c| cfg.cursor_color = c;
+        } else if (std.ascii.eqlIgnoreCase(key, "cursor-text-color") or std.ascii.eqlIgnoreCase(key, "cursor_text_color") or std.ascii.eqlIgnoreCase(key, "cursor-text") or std.ascii.eqlIgnoreCase(key, "cursor_text")) {
+            if (parseColor(val)) |c| cfg.cursor_text_color = c;
+        } else if (std.ascii.eqlIgnoreCase(key, "cursor")) {
+            // Foot two-color form (`cursor = <text> <bg>`) or Kitty single-color (`cursor = #bg`).
+            const trimmed = trimQuotes(val);
+            var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+            if (it.next()) |first| {
+                if (it.next()) |second| {
+                    if (parseColor(first)) |ct| cfg.cursor_text_color = ct;
+                    if (parseColor(second)) |cb| cfg.cursor_color = cb;
+                } else if (parseColor(first)) |cb| {
+                    cfg.cursor_color = cb;
+                }
+            }
         } else if (std.ascii.eqlIgnoreCase(key, "link-color") or std.ascii.eqlIgnoreCase(key, "link_color")) {
             if (parseColor(val)) |c| cfg.link_color = c;
         } else if (std.ascii.eqlIgnoreCase(key, "palette")) {
@@ -687,4 +702,22 @@ test "parse click-to-move" {
 
     parse("click_to_move = yes\n", &cfg, std.testing.allocator);
     try std.testing.expectEqual(@as(?bool, true), cfg.click_to_move);
+}
+
+test "parse cursor-text-color and foot/kitty cursor forms" {
+    var cfg = RuntimeConfig{};
+    defer cfg.deinit(std.testing.allocator);
+
+    parse("cursor-text-color = #112233\n", &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 0x112233), cfg.cursor_text_color);
+
+    parse("cursor_text_color = #445566\n", &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 0x445566), cfg.cursor_text_color);
+
+    parse("cursor = 000000 ffffff\n", &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 0x000000), cfg.cursor_text_color);
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFF), cfg.cursor_color);
+
+    parse("cursor = #abcdef\n", &cfg, std.testing.allocator);
+    try std.testing.expectEqual(@as(?u32, 0xABCDEF), cfg.cursor_color);
 }
