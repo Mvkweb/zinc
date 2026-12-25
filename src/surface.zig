@@ -108,10 +108,12 @@ pub fn Surface(comptime cfg: config_mod.Config) type {
         ui: UiState = .{},
 
         pub fn usesAltPadding(self: *const Self) bool {
+            if (!cfg.alt_screen) return false;
             return self.ctx.alt_active and self.normal_padding_until_ms == 0;
         }
 
         pub fn altPaddingDeadline(self: *const Self) i64 {
+            if (!cfg.alt_screen) return 0;
             return if (self.ctx.alt_active) self.normal_padding_until_ms else 0;
         }
 

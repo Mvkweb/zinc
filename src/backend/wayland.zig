@@ -5224,23 +5224,27 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             }
                         }
                     }
+                    var tab_closed = false;
                     // Shell gone with nothing left to read: Linux reports HUP
                     // without IN, so the read path never sees EIO and poll()
                     // would return instantly forever. Close just this tab.
                     if ((rev & linux.POLL.IN) == 0 and (rev & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
+                        tab_closed = true;
                         if (closed_n < closed.len) {
                             closed[closed_n] = i;
                             closed_n += 1;
                         }
                     }
-                    // Drain any queued alternate-screen exit before applying padding.
-                    const padding_deadline = s.altPaddingDeadline();
-                    if (i == self.tabs.active and self.resize_settle_ms == 0 and padding_deadline > 0) {
-                        const now = context_mod.nowMs();
-                        if (now >= padding_deadline) {
-                            self.resizeTab(s, now);
-                            s.ctx.grid.markAllDirty();
-                            self.needs_render = true;
+                    if (!tab_closed and (closed_n == 0 or closed[closed_n - 1] != i)) {
+                        // Drain any queued alternate-screen exit before applying padding.
+                        const padding_deadline = s.altPaddingDeadline();
+                        if (i == self.tabs.active and self.resize_settle_ms == 0 and padding_deadline > 0) {
+                            const now = context_mod.nowMs();
+                            if (now >= padding_deadline) {
+                                self.resizeTab(s, now);
+                                s.ctx.grid.markAllDirty();
+                                self.needs_render = true;
+                            }
                         }
                     }
                 }
@@ -8809,6 +8813,7 @@ test "a temporary alternate screen after SIGWINCH keeps the primary grid size" {
         .cell_h = 20,
         .ascent = 15,
     };
+    defer app.glyphs.deinit();
     _ = try app.tabs.add(gpa, s);
     defer app.tabs.deinit(gpa);
 
