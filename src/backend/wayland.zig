@@ -5892,7 +5892,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
 
             if (cfg.indium and self.menu.open) {
-                const act = self.menu.onKey(self.gpa, sym, mods.shift);
+                const act = self.menu.onKey(self.gpa, sym, mods.shift, self.width, self.height);
                 switch (act) {
                     .none => {
                         if (self.menu.wantsTextInput() and !mods.ctrl and !mods.alt) {

@@ -183,6 +183,27 @@ const CJK_FAMILIES = [_][]const u8{
 pub const fc = struct {
     var initialized: bool = false;
 
+    pub const FAMILY_NAME_MAX = 128;
+
+    /// Fixed-capacity family name. The picker keeps these inline so opening
+    /// the menu never allocates one string per installed font.
+    pub const FamilyEntry = struct {
+        name: [FAMILY_NAME_MAX]u8 = @splat(0),
+        len: u8 = 0,
+
+        pub fn slice(self: *const FamilyEntry) []const u8 {
+            return self.name[0..self.len];
+        }
+    };
+
+    pub const FamilyList = struct {
+        items: std.ArrayList(FamilyEntry) = .empty,
+
+        pub fn deinit(self: *FamilyList, gpa: std.mem.Allocator) void {
+            self.items.deinit(gpa);
+        }
+    };
+
     pub fn ensureInit() bool {
         if (initialized) return true;
         if (c.FcInit() != c.FcFalse) {
@@ -330,6 +351,51 @@ pub const fc = struct {
             count += 1;
         }
         return count;
+    }
+
+    fn familyLessThan(_: void, a: FamilyEntry, b: FamilyEntry) bool {
+        return std.ascii.lessThanIgnoreCase(a.slice(), b.slice());
+    }
+
+    /// Collect installed scalable font families for the settings picker.
+    /// Families are sorted case-insensitively and deduplicated. The caller
+    /// bounds the result with `max`; memory lives in `out` until deinit.
+    pub fn listFamilies(gpa: std.mem.Allocator, out: *FamilyList, max: usize) !void {
+        if (!ensureInit() or max == 0) return;
+        const pat = c.FcPatternCreate() orelse return;
+        defer c.FcPatternDestroy(pat);
+        _ = c.FcPatternAddBool(pat, c.FC_SCALABLE, c.FcTrue);
+
+        const os = c.FcObjectSetCreate() orelse return;
+        defer c.FcObjectSetDestroy(os);
+        _ = c.FcObjectSetAdd(os, c.FC_FAMILY);
+
+        const fs = c.FcFontList(null, pat, os) orelse return;
+        defer c.FcFontSetDestroy(fs);
+
+        const n_fonts: usize = @intCast(@max(0, fs.*.nfont));
+        var i: usize = 0;
+        while (i < n_fonts and out.items.items.len < max) : (i += 1) {
+            const font_pat = fs.*.fonts[i] orelse continue;
+            var fam_ptr: [*c]c.FcChar8 = null;
+            if (c.FcPatternGetString(font_pat, c.FC_FAMILY, 0, &fam_ptr) != c.FcResultMatch or fam_ptr == null) continue;
+            const fam = std.mem.span(@as([*:0]const u8, @ptrCast(fam_ptr)));
+            if (fam.len == 0 or fam.len > FAMILY_NAME_MAX) continue;
+
+            var dup = false;
+            for (out.items.items) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.slice(), fam)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            var entry = FamilyEntry{ .len = @intCast(fam.len) };
+            @memcpy(entry.name[0..fam.len], fam);
+            try out.items.append(gpa, entry);
+        }
+        std.mem.sort(FamilyEntry, out.items.items, {}, familyLessThan);
     }
 
     /// Tear down Fontconfig and release its internal XML config and font caches from RAM.
@@ -1723,6 +1789,19 @@ test "fontconfig sort fallbacks" {
     var lens: [4]usize = .{ 0, 0, 0, 0 };
     const n = fc.sortFallbacks("monospace", "", &paths, &lens);
     _ = n;
+}
+
+test "fontconfig family listing is sorted and unique" {
+    defer fc.deinit();
+    var list = fc.FamilyList{};
+    defer list.deinit(std.testing.allocator);
+    try fc.listFamilies(std.testing.allocator, &list, 128);
+    for (list.items.items, 0..) |entry, i| {
+        try std.testing.expect(entry.slice().len > 0);
+        if (i > 0) {
+            try std.testing.expect(!std.ascii.lessThanIgnoreCase(entry.slice(), list.items.items[i - 1].slice()));
+        }
+    }
 }
 
 test "bake produces LCD coverage when subpixel enabled" {

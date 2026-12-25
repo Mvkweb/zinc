@@ -97,6 +97,9 @@ const TRAY_H: i32 = TAB_H + TRAY_PAD * 2;
 const CAT_LABELS = [_][]const u8{ "Look", "Cursor", "Scroll", "Editors", "Window" };
 const CAT_BAR_H: i32 = 42;
 const ROW_H: i32 = 60;
+const FONT_ROW_H: i32 = 36;
+const FONT_VIEW_MAX: usize = 512;
+const FONT_VIEW_AUTO: u16 = std.math.maxInt(u16);
 const CARD_H: i32 = 368;
 const BODY_H: i32 = CARD_H - CAT_BAR_H; // 326px cleanly shows 5+ rows + spacious About/Help views
 const CARD_RIGHT_PAD: i32 = 22;
@@ -294,6 +297,42 @@ fn fitTextPrefix(text: []const u8, cell_w: i32, max_w: i32) TextFit {
     }
     while (last_good > 0 and text[last_good - 1] == ' ') : (last_good -= 1) {}
     return .{ .bytes = last_good, .dots = use_dots };
+}
+
+/// Byte offset of the longest suffix that fits `max_w`. Text fields use this
+/// while typing: the caret stays pinned at the end and the head scrolls away
+/// instead of replacing the tail with an ellipsis.
+fn fitTextSuffixStart(text: []const u8, cell_w: i32, max_w: i32) usize {
+    if (cell_w <= 0 or max_w <= 0) return text.len;
+    var total_w: i32 = 0;
+    var idx: usize = 0;
+    while (idx < text.len) {
+        const cp = utf8_mod.decode(text, &idx);
+        const wc: i32 = if (utf8_mod.isWide(cp)) 2 else 1;
+        total_w += wc * cell_w;
+    }
+    if (total_w <= max_w) return 0;
+    var rem = total_w;
+    idx = 0;
+    while (idx < text.len) {
+        if (rem <= max_w) return idx;
+        const cp = utf8_mod.decode(text, &idx);
+        const wc: i32 = if (utf8_mod.isWide(cp)) 2 else 1;
+        rem -= wc * cell_w;
+    }
+    return text.len;
+}
+
+/// The font row accepts either an installed family or a direct font file.
+/// Paths must win over substring matches so typing `/tmp/x.ttf` is not
+/// replaced by the first family that happens to contain part of that text.
+fn looksLikeFontPath(s: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, s, '/') != null) return true;
+    const exts = [_][]const u8{ ".ttf", ".otf", ".ttc", ".otc" };
+    for (exts) |ext| {
+        if (s.len > ext.len and std.ascii.eqlIgnoreCase(s[s.len - ext.len ..], ext)) return true;
+    }
+    return false;
 }
 
 pub const Theme = struct {
@@ -550,6 +589,103 @@ const InlineTextEdit = struct {
     len: usize = 0,
 };
 
+const FontPickerState = struct {
+    entries: ft_mod.fc.FamilyList = .{},
+    view: [FONT_VIEW_MAX]u16 = @splat(FONT_VIEW_AUTO),
+    view_len: usize = 0,
+    query_buf: [96]u8 = @splat(0),
+    query_len: usize = 0,
+    selected: usize = 0,
+    hover_idx: ?usize = null,
+    hover_btn: u8 = 0, // 0=none, 1=cancel, 2=apply
+    scroll_px: i32 = 0,
+
+    fn deinit(self: *FontPickerState, gpa: std.mem.Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    fn query(self: *const FontPickerState) []const u8 {
+        return self.query_buf[0..self.query_len];
+    }
+
+    fn matches(self: *const FontPickerState, name: []const u8) bool {
+        return self.query_len == 0 or std.ascii.findIgnoreCase(name, self.query()) != null;
+    }
+
+    fn rebuild(self: *FontPickerState) void {
+        self.view_len = 0;
+        if (self.query_len == 0) {
+            self.view[self.view_len] = FONT_VIEW_AUTO;
+            self.view_len += 1;
+        }
+        for (self.entries.items.items, 0..) |entry, i| {
+            if (self.view_len >= FONT_VIEW_MAX) break;
+            if (i > std.math.maxInt(u16)) break;
+            if (!self.matches(entry.slice())) continue;
+            self.view[self.view_len] = @intCast(i);
+            self.view_len += 1;
+        }
+        if (self.view_len == 0) {
+            self.selected = 0;
+        } else if (self.selected >= self.view_len) {
+            self.selected = self.view_len - 1;
+        }
+    }
+
+    fn rowLabel(self: *const FontPickerState, vis: usize) []const u8 {
+        const idx = self.view[vis];
+        if (idx == FONT_VIEW_AUTO) return "Automatic (fontconfig monospace)";
+        return self.entries.items.items[idx].slice();
+    }
+
+    fn rowValue(self: *const FontPickerState, vis: usize) []const u8 {
+        const idx = self.view[vis];
+        if (idx == FONT_VIEW_AUTO) return "";
+        return self.entries.items.items[idx].slice();
+    }
+
+    /// Preselect the active family, or seed the filter with a custom path.
+    fn selectCurrent(self: *FontPickerState, current: []const u8) void {
+        if (current.len == 0) {
+            self.selected = 0;
+            self.scroll_px = 0;
+            return;
+        }
+        for (self.entries.items.items, 0..) |entry, i| {
+            if (std.ascii.eqlIgnoreCase(entry.slice(), current)) {
+                self.selected = i + if (self.query_len == 0) @as(usize, 1) else 0;
+                self.scroll_px = @max(0, @as(i32, @intCast(self.selected)) * FONT_ROW_H - FONT_ROW_H * 2);
+                return;
+            }
+        }
+        if (current.len <= self.query_buf.len) {
+            @memcpy(self.query_buf[0..current.len], current);
+            self.query_len = current.len;
+            self.rebuild();
+        }
+        self.selected = 0;
+        self.scroll_px = 0;
+    }
+
+    fn maxScroll(self: *const FontPickerState, list_h: i32) i32 {
+        return @max(0, @as(i32, @intCast(self.view_len)) * FONT_ROW_H - list_h);
+    }
+
+    /// Scroll offset that is safe after a modal resize, when list_h changes
+    /// without any input event to clamp `scroll_px` first.
+    fn scrollFor(self: *const FontPickerState, list_h: i32) i32 {
+        return std.math.clamp(self.scroll_px, 0, self.maxScroll(list_h));
+    }
+
+    fn ensureVisible(self: *FontPickerState, list_h: i32) void {
+        if (list_h <= 0) return;
+        const top = @as(i32, @intCast(self.selected)) * FONT_ROW_H;
+        if (top < self.scroll_px) self.scroll_px = top;
+        if (top + FONT_ROW_H > self.scroll_px + list_h) self.scroll_px = top + FONT_ROW_H - list_h;
+        self.scroll_px = std.math.clamp(self.scroll_px, 0, self.maxScroll(list_h));
+    }
+};
+
 const SwitchAnim = struct {
     id: ?SettingId = null,
     active: bool = false,
@@ -646,6 +782,7 @@ pub const Menu = struct {
     text_edit: ?InlineTextEdit = null,
     editor_picker: ?EditorPickerState = null,
     color_picker: ?ColorPickerState = null,
+    font_picker: ?FontPickerState = null,
     color_atlas_gen: u64 = 0,
 
     const Self = @This();
@@ -682,6 +819,7 @@ pub const Menu = struct {
 
     pub fn closeMenu(self: *Self, gpa: std.mem.Allocator) void {
         self.dismissEditorPicker(gpa);
+        self.dismissFontPicker(gpa);
         self.color_picker = null;
         self.text_edit = null;
         if (!self.open) return;
@@ -704,6 +842,13 @@ pub const Menu = struct {
             ep.catalog.deinit(gpa);
             ep.packed_icons.deinit(gpa);
             self.editor_picker = null;
+        }
+    }
+
+    fn dismissFontPicker(self: *Self, gpa: std.mem.Allocator) void {
+        if (self.font_picker) |*fp| {
+            fp.deinit(gpa);
+            self.font_picker = null;
         }
     }
 
@@ -1275,8 +1420,40 @@ pub const Menu = struct {
         };
     }
 
+    fn openFontPickerModal(self: *Self, gpa: std.mem.Allocator) void {
+        self.dismissFontPicker(gpa);
+        self.dismissEditorPicker(gpa);
+        self.color_picker = null;
+        self.text_edit = null;
+
+        var fp = FontPickerState{};
+        ft_mod.fc.listFamilies(gpa, &fp.entries, FONT_VIEW_MAX) catch {};
+        fp.rebuild();
+        fp.selectCurrent(self.snap.fontFamily());
+        self.font_picker = fp;
+    }
+
+    fn commitFontPicker(self: *Self, gpa: std.mem.Allocator) MenuAction {
+        const fp = &(self.font_picker orelse return .none);
+        const q = std.mem.trim(u8, fp.query(), " \t");
+        const chosen = if (q.len > 0 and (fp.view_len == 0 or looksLikeFontPath(q)))
+            q
+        else if (fp.view_len > 0)
+            fp.rowValue(fp.selected)
+        else
+            q;
+        const n = @min(chosen.len, self.snap.font_family_buf.len);
+        @memcpy(self.snap.font_family_buf[0..n], chosen[0..n]);
+        self.snap.font_family_len = n;
+        var qbuf: [256]u8 = undefined;
+        const quoted = std.mem.print(&qbuf, "\"{s}\"", .{chosen}) catch "\"\"";
+        self.dismissFontPicker(gpa);
+        return .{ .write_config = ConfigWrite.init("font-family", quoted) };
+    }
+
     fn openEditorPickerModal(self: *Self, gpa: std.mem.Allocator, kind: editors_mod.EditorKind) void {
         self.dismissEditorPicker(gpa);
+        self.dismissFontPicker(gpa);
         const cat = editors_mod.discoverEditors(gpa, kind) catch return;
         const cur = if (kind == .gui) self.snap.editorCmd() else self.snap.editorTermCmd();
         var sel_idx: usize = cat.items.items.len -| 1;
@@ -1348,13 +1525,32 @@ pub const Menu = struct {
 
     pub fn wantsTextInput(self: *const Self) bool {
         if (!self.open) return false;
-        if (self.text_edit != null or self.color_picker != null) return true;
+        if (self.text_edit != null or self.color_picker != null or self.font_picker != null) return true;
         if (self.editor_picker) |ep| return ep.custom_active;
         return false;
     }
 
     pub fn onTextInput(self: *Self, utf8: []const u8) MenuAction {
         if (!self.open or utf8.len == 0) return .none;
+        if (self.font_picker) |*fp| {
+            // The key handler delivers whole UTF-8 sequences; refuse a
+            // cramped field instead of cutting a sequence in half.
+            if (fp.query_len + utf8.len > fp.query_buf.len - 1) return .none;
+            var changed = false;
+            for (utf8) |b| {
+                // Keep UTF-8 bytes so non-ASCII family names are searchable.
+                if (b >= 0x20 and b != 0x7F and b != '"' and fp.query_len < fp.query_buf.len - 1) {
+                    fp.query_buf[fp.query_len] = b;
+                    fp.query_len += 1;
+                    changed = true;
+                }
+            }
+            if (!changed) return .none;
+            fp.selected = 0;
+            fp.scroll_px = 0;
+            fp.rebuild();
+            return .redraw;
+        }
         if (self.text_edit) |*te| {
             for (utf8) |b| {
                 if (b >= 0x20 and b < 0x7F and b != '"' and te.len < te.buf.len - 1) {
@@ -1389,7 +1585,7 @@ pub const Menu = struct {
         return .none;
     }
 
-    pub fn onKey(self: *Self, gpa: std.mem.Allocator, sym: u32, shift: bool) MenuAction {
+    pub fn onKey(self: *Self, gpa: std.mem.Allocator, sym: u32, shift: bool, win_w: i32, win_h: i32) MenuAction {
         if (!self.open) return .none;
         const K_ESC: u32 = 0xff1b;
         const K_RET: u32 = 0xff0d;
@@ -1403,8 +1599,67 @@ pub const Menu = struct {
         const K_DOWN: u32 = 0xff54;
         const K_PGUP: u32 = 0xff55;
         const K_PGDN: u32 = 0xff56;
+        const K_HOME: u32 = 0xff50;
+        const K_END: u32 = 0xff57;
 
-        // 1. Color Picker modal keyboard handling.
+        // 1. Font Picker modal keyboard handling.
+        if (self.font_picker) |*fp| {
+            const eg = fontModalGeom(fontModalBox(win_w, win_h));
+            if (sym == K_ESC) {
+                self.dismissFontPicker(gpa);
+                return .redraw;
+            }
+            if (sym == K_BS) {
+                if (fp.query_len == 0) return .none;
+                fp.query_len -= 1;
+                // Never leave half of a multi-byte UTF-8 sequence behind.
+                while (fp.query_len > 0 and (fp.query_buf[fp.query_len] & 0xC0) == 0x80) fp.query_len -= 1;
+                fp.selected = 0;
+                fp.scroll_px = 0;
+                fp.rebuild();
+                return .redraw;
+            }
+            if (sym == K_UP) {
+                if (fp.view_len > 0) {
+                    fp.selected = if (fp.selected == 0) fp.view_len - 1 else fp.selected - 1;
+                    fp.ensureVisible(eg.list_h);
+                    return .redraw;
+                }
+                return .none;
+            }
+            if (sym == K_DOWN) {
+                if (fp.view_len > 0) {
+                    fp.selected = (fp.selected + 1) % fp.view_len;
+                    fp.ensureVisible(eg.list_h);
+                    return .redraw;
+                }
+                return .none;
+            }
+            if (sym == K_PGUP or sym == K_PGDN) {
+                if (fp.view_len > 0) {
+                    const delta: i32 = if (sym == K_PGUP) -6 else 6;
+                    const next = @as(i32, @intCast(fp.selected)) + delta;
+                    fp.selected = @intCast(std.math.clamp(next, 0, @as(i32, @intCast(fp.view_len - 1))));
+                    fp.ensureVisible(eg.list_h);
+                    return .redraw;
+                }
+                return .none;
+            }
+            if (sym == K_HOME or sym == K_END) {
+                if (fp.view_len > 0) {
+                    fp.selected = if (sym == K_HOME) 0 else fp.view_len - 1;
+                    fp.ensureVisible(eg.list_h);
+                    return .redraw;
+                }
+                return .none;
+            }
+            if (sym == K_RET or sym == K_KP_RET) {
+                return self.commitFontPicker(gpa);
+            }
+            return .none;
+        }
+
+        // 2. Color Picker modal keyboard handling.
         if (self.color_picker) |*cp| {
             if (sym == K_ESC) {
                 self.color_picker = null;
@@ -1424,7 +1679,7 @@ pub const Menu = struct {
             return .none;
         }
 
-        // 2. Editor Chooser modal keyboard handling.
+        // 3. Editor Chooser modal keyboard handling.
         if (self.editor_picker) |*ep| {
             if (sym == K_ESC) {
                 if (ep.custom_active) {
@@ -1462,7 +1717,7 @@ pub const Menu = struct {
             return .none;
         }
 
-        // 3. Inline text input field (font-family / shell).
+        // 4. Inline text input field (shell / custom command).
         if (self.text_edit) |*te| {
             if (sym == K_ESC) {
                 self.text_edit = null;
@@ -1492,7 +1747,7 @@ pub const Menu = struct {
             return .none;
         }
 
-        // 4. Main Overlay navigation.
+        // 5. Main Overlay navigation.
         if (sym == K_ESC) return .close;
         if (sym == K_LEFT or (shift and sym == K_TAB) or sym == K_ISO_TAB) {
             const cur: u8 = @backingInt(self.active_tab);
@@ -1574,7 +1829,11 @@ pub const Menu = struct {
                 break :blk .redraw;
             },
             .text => blk: {
-                const s = if (def.id == .font_family) self.snap.fontFamily() else self.snap.shellCmd();
+                if (def.id == .font_family) {
+                    self.openFontPickerModal(gpa);
+                    break :blk .redraw;
+                }
+                const s = self.snap.shellCmd();
                 var te = InlineTextEdit{ .target_id = def.id };
                 const n = @min(s.len, te.buf.len);
                 @memcpy(te.buf[0..n], s[0..n]);
@@ -1587,6 +1846,18 @@ pub const Menu = struct {
 
     pub fn onScroll(self: *Self, delta_px: i32, bx: i32, by: i32, win_w: i32, win_h: i32) MenuAction {
         if (!self.open or delta_px == 0) return .none;
+        if (self.font_picker) |*fp| {
+            const modal = fontModalBox(win_w, win_h);
+            if (pointIn(modal, bx, by)) {
+                const eg = fontModalGeom(modal);
+                const next = std.math.clamp(fp.scrollFor(eg.list_h) + delta_px, 0, fp.maxScroll(eg.list_h));
+                if (next != fp.scroll_px) {
+                    fp.scroll_px = next;
+                    return .redraw;
+                }
+            }
+            return .none;
+        }
         if (self.editor_picker) |*ep| {
             const modal = editorModalBox(win_w, win_h);
             if (pointIn(modal, bx, by)) {
@@ -1616,6 +1887,30 @@ pub const Menu = struct {
 
     pub fn onPointerMove(self: *Self, bx: i32, by: i32, win_w: i32, win_h: i32) MenuAction {
         if (!self.open) return .none;
+        if (self.font_picker) |*fp| {
+            const modal = fontModalBox(win_w, win_h);
+            const eg = fontModalGeom(modal);
+            var nh: ?usize = null;
+            if (by >= eg.list_top and by < eg.list_top + eg.list_h) {
+                const rel = by - eg.list_top + fp.scrollFor(eg.list_h);
+                if (rel >= 0) {
+                    const ri: usize = @intCast(@divTrunc(rel, FONT_ROW_H));
+                    if (ri < fp.view_len) nh = ri;
+                }
+            }
+            var nbtn: u8 = 0;
+            if (pointIn(eg.cancel_btn, bx, by)) {
+                nbtn = 1;
+            } else if (pointIn(eg.apply_btn, bx, by)) {
+                nbtn = 2;
+            }
+            if (nh != fp.hover_idx or nbtn != fp.hover_btn) {
+                fp.hover_idx = nh;
+                fp.hover_btn = nbtn;
+                return .redraw;
+            }
+            return .none;
+        }
         if (self.editor_picker) |*ep| {
             const modal = editorModalBox(win_w, win_h);
             const eg = editorModalGeom(modal);
@@ -1748,7 +2043,36 @@ pub const Menu = struct {
     pub fn onPointerButton(self: *Self, gpa: std.mem.Allocator, bx: i32, by: i32, pressed: bool, win_w: i32, win_h: i32) MenuAction {
         if (!self.open or !pressed) return .none;
 
-        // 1. Editor Picker Modal clicks.
+        // 1. Font Picker Modal clicks.
+        if (self.font_picker) |*fp| {
+            const modal = fontModalBox(win_w, win_h);
+            if (!pointIn(modal, bx, by)) {
+                self.dismissFontPicker(gpa);
+                return .redraw;
+            }
+            const eg = fontModalGeom(modal);
+            if (pointIn(eg.cancel_btn, bx, by)) {
+                self.dismissFontPicker(gpa);
+                return .redraw;
+            }
+            if (pointIn(eg.apply_btn, bx, by)) {
+                return self.commitFontPicker(gpa);
+            }
+            if (by >= eg.list_top and by < eg.list_top + eg.list_h) {
+                const rel = by - eg.list_top + fp.scrollFor(eg.list_h);
+                if (rel >= 0) {
+                    const ri: usize = @intCast(@divTrunc(rel, FONT_ROW_H));
+                    if (ri < fp.view_len) {
+                        if (fp.selected == ri) return self.commitFontPicker(gpa);
+                        fp.selected = ri;
+                        return .redraw;
+                    }
+                }
+            }
+            return .none;
+        }
+
+        // 2. Editor Picker Modal clicks.
         if (self.editor_picker) |*ep| {
             const modal = editorModalBox(win_w, win_h);
             if (!pointIn(modal, bx, by)) {
@@ -1788,7 +2112,7 @@ pub const Menu = struct {
             return .none;
         }
 
-        // 2. Color Picker Modal clicks.
+        // 3. Color Picker Modal clicks.
         if (self.color_picker) |*cp| {
             const modal = colorModalBox(win_w, win_h);
             if (!pointIn(modal, bx, by)) {
@@ -1924,7 +2248,7 @@ pub const Menu = struct {
 
     pub fn pointerCursorActive(self: *const Self) bool {
         if (!self.open) return false;
-        if (self.editor_picker != null or self.color_picker != null) return true;
+        if (self.editor_picker != null or self.color_picker != null or self.font_picker != null) return true;
         return self.hover_tab != null or self.hover_cat != null or self.hover_row != null or self.hover_sub != 0;
     }
 
@@ -1985,6 +2309,35 @@ pub const Menu = struct {
             .list_h = list_h,
             .custom_box = custom_box,
             .footer_div_y = modal.y + modal.h - 59,
+            .cancel_btn = .{ .x = modal.x + modal.w - 198, .y = btn_y, .w = 82, .h = 32 },
+            .apply_btn = .{ .x = modal.x + modal.w - 108, .y = btn_y, .w = 92, .h = 32 },
+        };
+    }
+
+    fn fontModalBox(win_w: i32, win_h: i32) Box {
+        const w = @min(460, @max(300, win_w - 32));
+        const h = @min(440, @max(330, win_h - 40));
+        return .{ .x = @divTrunc(win_w - w, 2), .y = @divTrunc(win_h - h, 2), .w = w, .h = h };
+    }
+
+    fn fontModalGeom(modal: Box) struct {
+        search_box: Box,
+        list_top: i32,
+        list_h: i32,
+        footer_div_y: i32,
+        cancel_btn: Box,
+        apply_btn: Box,
+    } {
+        const search_box = Box{ .x = modal.x + 16, .y = modal.y + 96, .w = modal.w - 32, .h = 32 };
+        const list_top = modal.y + 140;
+        const footer_div_y = modal.y + modal.h - 59;
+        const list_h = @max(54, footer_div_y - 12 - list_top);
+        const btn_y = modal.y + modal.h - 48;
+        return .{
+            .search_box = search_box,
+            .list_top = list_top,
+            .list_h = list_h,
+            .footer_div_y = footer_div_y,
             .cancel_btn = .{ .x = modal.x + modal.w - 198, .y = btn_y, .w = 82, .h = 32 },
             .apply_btn = .{ .x = modal.x + modal.w - 108, .y = btn_y, .w = 92, .h = 32 },
         };
@@ -2426,6 +2779,24 @@ pub const Menu = struct {
         }
     }
 
+    fn appendTextTailGpu(
+        gpa: std.mem.Allocator,
+        instances: *std.ArrayList(gl_mod.Instance),
+        glyphs: gl_mod.GlyphLookupCtx,
+        vis_rect: [4]f32,
+        text: []const u8,
+        start_x: i32,
+        start_y: i32,
+        max_w: i32,
+        fg_rgb: u32,
+        style: ft_mod.Style,
+        atlas_size: u16,
+        ga: f32,
+    ) !i32 {
+        const start = fitTextSuffixStart(text, glyphs.cell_w, max_w);
+        return appendTextSliceGpu(gpa, instances, glyphs, vis_rect, text[start..], start_x, start_y, fg_rgb, style, atlas_size, ga);
+    }
+
     fn appendBadgeGpu(
         gpa: std.mem.Allocator,
         instances: *std.ArrayList(gl_mod.Instance),
@@ -2712,9 +3083,11 @@ pub const Menu = struct {
             .quit => try self.appendHelpCardGpu(gpa, instances, lay, win_vis, card_vis, y_off_i, atlas_size, glyphs, panel_a),
         }
 
-        // 5. Modal overlays (Editor Picker / Color Picker).
+        // 5. Modal overlays (Editor Picker / Font Picker / Color Picker).
         if (self.editor_picker != null) {
             try self.appendEditorModalGpu(gpa, instances, win_w, win_h, win_vis, y_drift, atlas_size, glyphs, panel_a);
+        } else if (self.font_picker != null) {
+            try self.appendFontModalGpu(gpa, instances, win_w, win_h, win_vis, y_drift, atlas_size, glyphs, panel_a);
         } else if (self.color_picker != null) {
             try self.appendColorModalGpu(gpa, instances, win_w, win_h, win_vis, y_drift, atlas_size, glyphs, panel_a);
         }
@@ -3389,11 +3762,12 @@ pub const Menu = struct {
                         .uv = .{ 0, 0, 0, 0 },
                     });
                     const ty = centerTextY(by, 28, glyphs.ascent);
+                    var text_end = bx + 10;
                     if (disp.len > 0) {
-                        try appendTextBoundGpu(gpa, instances, glyphs, body_vis, disp, bx + 10, ty, bw - 20, if (s.len > 0 or editing) th.title_fg else th.muted_fg, .regular, atlas_size, ga);
+                        text_end = try appendTextTailGpu(gpa, instances, glyphs, body_vis, disp, bx + 10, ty, bw - 20, if (s.len > 0 or editing) th.title_fg else th.muted_fg, .regular, atlas_size, ga);
                     }
                     if (editing) {
-                        const caret_x = bx + 10 + @min(bw - 22, textWidthPx(s, glyphs.cell_w) + 1);
+                        const caret_x = @min(bx + bw - 10, text_end + 1);
                         try self.appendTextCursorGpu(gpa, instances, body_vis, caret_x, by, 28, glyphs.ascent, th.accent_hi, ga);
                     }
                 },
@@ -3815,12 +4189,13 @@ pub const Menu = struct {
         });
         const custom_s = ep.custom_buf[0..ep.custom_len];
         const custom_ty = centerTextY(cbox.y, cbox.h, glyphs.ascent);
+        var custom_end = cbox.x + 12;
         if (custom_s.len > 0 or !ep.custom_active) {
             const cdisp = if (custom_s.len > 0) custom_s else "Click to type custom template...";
-            try appendTextBoundGpu(gpa, instances, glyphs, m_vis, cdisp, cbox.x + 12, custom_ty, cbox.w - 24, if (custom_s.len > 0) th.title_fg else th.muted_fg, .regular, atlas_size, ga);
+            custom_end = try appendTextTailGpu(gpa, instances, glyphs, m_vis, cdisp, cbox.x + 12, custom_ty, cbox.w - 24, if (custom_s.len > 0) th.title_fg else th.muted_fg, .regular, atlas_size, ga);
         }
         if (ep.custom_active) {
-            const caret_x = cbox.x + 12 + @min(cbox.w - 26, textWidthPx(custom_s, glyphs.cell_w) + 1);
+            const caret_x = @min(cbox.x + cbox.w - 12, custom_end + 1);
             try self.appendTextCursorGpu(gpa, instances, m_vis, caret_x, cbox.y, cbox.h, glyphs.ascent, th.accent_hi, ga);
         }
 
@@ -3841,6 +4216,199 @@ pub const Menu = struct {
         const apply_b = Box{ .x = eg.apply_btn.x, .y = eg.apply_btn.y + y_off, .w = eg.apply_btn.w, .h = eg.apply_btn.h };
         try appendDitherButtonGpu(gpa, instances, m_vis, cancel_b, "Cancel", .outline, ep.hover_btn == 2, false, th, atlas_size, glyphs, ga);
         try appendDitherButtonGpu(gpa, instances, m_vis, apply_b, "Apply", .primary, ep.hover_btn == 3, false, th, atlas_size, glyphs, ga);
+    }
+
+    fn appendFontModalGpu(
+        self: *const Self,
+        gpa: std.mem.Allocator,
+        instances: *std.ArrayList(gl_mod.Instance),
+        win_w: i32,
+        win_h: i32,
+        win_vis: [4]f32,
+        y_drift: f32,
+        atlas_size: u16,
+        glyphs: gl_mod.GlyphLookupCtx,
+        ga: f32,
+    ) !void {
+        const fp = &(self.font_picker orelse return);
+        const th = self.theme;
+        try instances.append(gpa, .{
+            .rect = .{ 0, 0, @floatFromInt(win_w), @floatFromInt(win_h) },
+            .mask = .{ 0, 0, 0, 0 },
+            .vis = win_vis,
+            .c0 = gl_mod.Renderer.rgba(0x000000, 150),
+            .c1 = .{ 0, 0, 0, 0 },
+            .p0 = .{ 0, -1.0, 0, 0 },
+            .p1 = .{ 0, 0, 0, 0 },
+            .flags = .{ 0, 0, 0, ga },
+            .uv = .{ 0, 0, 0, 0 },
+        });
+
+        const modal = fontModalBox(win_w, win_h);
+        const eg = fontModalGeom(modal);
+        const mx: f32 = @floatFromInt(modal.x);
+        const my: f32 = @as(f32, @floatFromInt(modal.y)) + y_drift;
+        const mw: f32 = @floatFromInt(modal.w);
+        const mh: f32 = @floatFromInt(modal.h);
+        const m_vis = [4]f32{ mx + 1.0, my + 1.0, mx + mw - 1.0, my + mh - 1.0 };
+        const y_off: i32 = @intFromFloat(@round(y_drift));
+
+        try instances.append(gpa, .{
+            .rect = .{ mx - 12.0, my - 6.0, mw + 24.0, mh + 22.0 },
+            .mask = .{ 0, 0, 0, 0 },
+            .vis = win_vis,
+            .c0 = .{ 0, 0, 0, 1 },
+            .c1 = .{ 0, 0, 0, 0 },
+            .p0 = .{ 16.0, -1.0, 0, 12.0 },
+            .p1 = .{ 0, 0, 0, 0 },
+            .flags = .{ 7, 0, 0, ga },
+            .uv = .{ 0, 0, 0, 0 },
+        });
+        try instances.append(gpa, .{
+            .rect = .{ mx, my, mw, mh },
+            .mask = .{ 0, 0, 0, 0 },
+            .vis = win_vis,
+            .c0 = gl_mod.Renderer.rgba(th.card_bg, 252),
+            .c1 = gl_mod.Renderer.rgba(th.card_border, 96),
+            .p0 = .{ 16.0, -1.0, 0, 0 },
+            .p1 = .{ 0, 0, 0, 0 },
+            .flags = .{ 0, 0, 1.0, ga },
+            .uv = .{ 0, 0, 0, 0 },
+        });
+        try instances.append(gpa, .{
+            .rect = .{ mx + 1.0, my + 1.0, mw - 2.0, 56.0 },
+            .mask = .{ mx, my, mw, mh },
+            .vis = m_vis,
+            .c0 = gl_mod.Renderer.rgba(th.accent, 235),
+            .c1 = gl_mod.Renderer.rgba(th.accent_hi, 255),
+            .p0 = .{ 15.0, 16.0, 2.0, 10.0 },
+            .p1 = .{ self.anim_time_s, 0.88, 0.28, 0.13 },
+            .flags = .{ 10, 3.0, 0.90, ga },
+            .uv = .{ 0, 0, 0, 0 },
+        });
+
+        try appendTextGpu(gpa, instances, glyphs, m_vis, "Appearance", modal.x + 18, modal.y + 38 + y_off, th.tab_fg, .regular, atlas_size, ga);
+        try appendTextGpu(gpa, instances, glyphs, m_vis, "Font family", modal.x + 18, modal.y + 58 + y_off, th.hero_word, .bold, atlas_size, ga);
+        try appendTextBoundGpu(gpa, instances, glyphs, m_vis, "Installed families · restart to apply", modal.x + 18, modal.y + 78 + y_off, modal.w - 36, th.muted_fg, .regular, atlas_size, ga);
+
+        const sb = Box{ .x = eg.search_box.x, .y = eg.search_box.y + y_off, .w = eg.search_box.w, .h = eg.search_box.h };
+        try instances.append(gpa, .{
+            .rect = .{ @floatFromInt(sb.x), @floatFromInt(sb.y), @floatFromInt(sb.w), @floatFromInt(sb.h) },
+            .mask = .{ 0, 0, 0, 0 },
+            .vis = m_vis,
+            .c0 = gl_mod.Renderer.rgba(th.tile_bg, 255),
+            .c1 = gl_mod.Renderer.rgba(th.accent_hi, 235),
+            .p0 = .{ 8.0, -1.0, 0, 0 },
+            .p1 = .{ 0, 0, 0, 0 },
+            .flags = .{ 0, 0, 0, ga },
+            .uv = .{ 0, 0, 0, 0 },
+        });
+        const q = fp.query();
+        const search_ty = centerTextY(sb.y, sb.h, glyphs.ascent);
+        const search_s = if (q.len > 0) q else "Search installed fonts...";
+        const search_end = try appendTextTailGpu(gpa, instances, glyphs, m_vis, search_s, sb.x + 12, search_ty, sb.w - 26, if (q.len > 0) th.title_fg else th.muted_fg, .regular, atlas_size, ga);
+        const caret_x = @min(sb.x + sb.w - 12, search_end + 1);
+        try self.appendTextCursorGpu(gpa, instances, m_vis, caret_x, sb.y, sb.h, glyphs.ascent, th.accent_hi, ga);
+
+        const list_bottom = eg.list_top + eg.list_h;
+        const scroll = fp.scrollFor(eg.list_h);
+        const list_vis = [4]f32{ mx + 10.0, @as(f32, @floatFromInt(eg.list_top)) + y_drift, mx + mw - 10.0, @as(f32, @floatFromInt(list_bottom)) + y_drift };
+        const row_x_i = modal.x + 14;
+        const row_w_i = modal.w - 28;
+        const row_x: f32 = @floatFromInt(row_x_i);
+        const row_w: f32 = @floatFromInt(row_w_i);
+        const row_vis_h: f32 = @floatFromInt(FONT_ROW_H - 2);
+        const first: usize = if (scroll <= 0) 0 else @intCast(@divTrunc(scroll, FONT_ROW_H));
+        for (first..fp.view_len) |i| {
+            const ry = eg.list_top + @as(i32, @intCast(i)) * FONT_ROW_H - scroll + y_off;
+            if (ry + FONT_ROW_H <= eg.list_top + y_off) continue;
+            if (ry >= list_bottom + y_off) break;
+
+            const is_sel = fp.selected == i;
+            const is_hov = fp.hover_idx == @as(?usize, i);
+            if (is_sel or is_hov) {
+                try instances.append(gpa, .{
+                    .rect = .{ row_x, @floatFromInt(ry), row_w, row_vis_h },
+                    .mask = .{ 0, 0, 0, 0 },
+                    .vis = list_vis,
+                    .c0 = gl_mod.Renderer.rgba(if (is_sel) th.tile_bg else th.row_hover, if (is_sel) 250 else 185),
+                    .c1 = .{ 0, 0, 0, 0 },
+                    .p0 = .{ 10.0, -1.0, 0, 0 },
+                    .p1 = .{ 0, 0, 0, 0 },
+                    .flags = .{ 0, 0, 0, ga },
+                    .uv = .{ 0, 0, 0, 0 },
+                });
+            }
+            if (is_sel) {
+                const ramp_w = @min(112.0, row_w * 0.36);
+                try instances.append(gpa, .{
+                    .rect = .{ row_x + row_w - ramp_w, @floatFromInt(ry), ramp_w, row_vis_h },
+                    .mask = .{ row_x, @floatFromInt(ry), row_w, row_vis_h },
+                    .vis = list_vis,
+                    .c0 = gl_mod.Renderer.rgba(th.accent, 0),
+                    .c1 = gl_mod.Renderer.rgba(th.accent, 96),
+                    .p0 = .{ 0, 10.0, 2.0, 1.0 },
+                    .p1 = .{ 0, 0, 0, 0 },
+                    .flags = .{ 1, 0, 1.0, ga },
+                    .uv = .{ 0, 0, 0, 0 },
+                });
+            }
+            const label = fp.rowLabel(i);
+            const is_auto = fp.view[i] == FONT_VIEW_AUTO;
+            try appendTextBoundGpu(gpa, instances, glyphs, list_vis, label, row_x_i + 12, centerTextY(ry, FONT_ROW_H, glyphs.ascent), row_w_i - 44, if (is_sel) th.hero_word else if (is_auto) th.muted_fg else th.tab_fg, if (is_sel) .bold else .regular, atlas_size, ga);
+            if (is_sel) {
+                try appendPixelCheckGpu(gpa, instances, list_vis, row_x_i + row_w_i - 26, ry + @divTrunc(FONT_ROW_H - 14, 2), th.accent_hi, ga);
+            }
+        }
+
+        if (fp.view_len == 0) {
+            try appendTextBoundGpu(gpa, instances, glyphs, list_vis, "No matching families", modal.x + 18, eg.list_top + 14 + y_off, modal.w - 36, th.title_fg, .bold, atlas_size, ga);
+            try appendTextBoundGpu(gpa, instances, glyphs, list_vis, "Enter applies this name or path", modal.x + 18, eg.list_top + 38 + y_off, modal.w - 36, th.muted_fg, .regular, atlas_size, ga);
+        }
+
+        const content_h = @as(i32, @intCast(fp.view_len)) * FONT_ROW_H;
+        if (content_h > eg.list_h) {
+            const track_h = eg.list_h - 8;
+            const thumb_h = @max(22, @divTrunc(track_h * eg.list_h, content_h));
+            const max_s = @max(1, content_h - eg.list_h);
+            const thumb_y = eg.list_top + 4 + @divTrunc((track_h - thumb_h) * scroll, max_s) + y_off;
+            try instances.append(gpa, .{
+                .rect = .{ mx + mw - 8.0, @floatFromInt(thumb_y), 4.0, @floatFromInt(thumb_h) },
+                .mask = .{ 0, 0, 0, 0 },
+                .vis = m_vis,
+                .c0 = gl_mod.Renderer.rgba(th.accent, 150),
+                .c1 = .{ 0, 0, 0, 0 },
+                .p0 = .{ 2.0, -1.0, 0, 0 },
+                .p1 = .{ 0, 0, 0, 0 },
+                .flags = .{ 0, 0, 0, ga },
+                .uv = .{ 0, 0, 0, 0 },
+            });
+        }
+
+        try instances.append(gpa, .{
+            .rect = .{ mx + 16.0, @as(f32, @floatFromInt(eg.footer_div_y + y_off)), mw - 32.0, 1.0 },
+            .mask = .{ 0, 0, 0, 0 },
+            .vis = m_vis,
+            .c0 = gl_mod.Renderer.rgba(th.divider, 95),
+            .c1 = .{ 0, 0, 0, 0 },
+            .p0 = .{ 0, -1.0, 0, 0 },
+            .p1 = .{ 0, 0, 0, 0 },
+            .flags = .{ 0, 0, 0, ga },
+            .uv = .{ 0, 0, 0, 0 },
+        });
+
+        var cbuf: [48]u8 = undefined;
+        const count_s = if (fp.query_len == 0)
+            std.fmt.bufPrint(&cbuf, "{d} families", .{fp.view_len -| 1}) catch ""
+        else
+            std.fmt.bufPrint(&cbuf, "{d} matches", .{fp.view_len}) catch "";
+        const count_y = centerTextY(eg.cancel_btn.y + y_off, eg.cancel_btn.h, glyphs.ascent);
+        try appendTextGpu(gpa, instances, glyphs, m_vis, count_s, modal.x + 18, count_y, th.muted_fg, .regular, atlas_size, ga);
+
+        const cancel_b = Box{ .x = eg.cancel_btn.x, .y = eg.cancel_btn.y + y_off, .w = eg.cancel_btn.w, .h = eg.cancel_btn.h };
+        const apply_b = Box{ .x = eg.apply_btn.x, .y = eg.apply_btn.y + y_off, .w = eg.apply_btn.w, .h = eg.apply_btn.h };
+        try appendDitherButtonGpu(gpa, instances, m_vis, cancel_b, "Cancel", .outline, fp.hover_btn == 1, false, th, atlas_size, glyphs, ga);
+        try appendDitherButtonGpu(gpa, instances, m_vis, apply_b, "Apply", .primary, fp.hover_btn == 2, false, th, atlas_size, glyphs, ga);
     }
 
     fn appendColorModalGpu(
@@ -4208,6 +4776,72 @@ pub const Menu = struct {
             blitTextCpu(buf, W, H, atlas, glyphs, "Cancel", eg.cancel_btn.x + @divTrunc(eg.cancel_btn.w - textWidthPx("Cancel", glyphs.cell_w), 2), centerTextY(eg.cancel_btn.y, eg.cancel_btn.h, glyphs.ascent), th.tab_fg, .regular);
             software.fillDitherRectPremult(buf, W, H, eg.apply_btn.x, eg.apply_btn.y, eg.apply_btn.w, eg.apply_btn.h, 8, th.accent_hi, 255, th.accent_lo, 255, false, true, 2, 0, null);
             blitTextCpu(buf, W, H, atlas, glyphs, "Apply", eg.apply_btn.x + @divTrunc(eg.apply_btn.w - textWidthPx("Apply", glyphs.cell_w), 2), centerTextY(eg.apply_btn.y, eg.apply_btn.h, glyphs.ascent), th.accent_fg, .bold);
+        } else if (self.font_picker) |*fp| {
+            const modal = fontModalBox(win_w, win_h);
+            const eg = fontModalGeom(modal);
+            software.fillRectBlend(buf, W, H, 0, 0, W, H, 0x000000, 150, dmg);
+            software.fillRoundedRectPremult(buf, W, H, modal.x, modal.y, modal.w, modal.h, 16, th.card_bg, 252, th.card_border, 96, true, null);
+            software.fillAuroraRectPremult(buf, W, H, modal.x + 1, modal.y + 1, modal.w - 2, 56, 15, th.accent, th.accent_hi, 2, self.anim_time_s, 0.88);
+            blitTextCpu(buf, W, H, atlas, glyphs, "Appearance", modal.x + 18, modal.y + 38, th.tab_fg, .regular);
+            blitTextCpu(buf, W, H, atlas, glyphs, "Font family", modal.x + 18, modal.y + 58, th.hero_word, .bold);
+            blitTextBoundCpu(buf, W, H, atlas, glyphs, "Installed families · restart to apply", modal.x + 18, modal.y + 78, modal.w - 36, th.muted_fg, .regular);
+
+            const sb = eg.search_box;
+            software.fillRoundedRectPremult(buf, W, H, sb.x, sb.y, sb.w, sb.h, 8, th.tile_bg, 255, th.accent_hi, 235, false, null);
+            const q = fp.query();
+            const search_s = if (q.len > 0) q else "Search installed fonts...";
+            const search_ty = centerTextY(sb.y, sb.h, glyphs.ascent);
+            const search_end = blitTextTailCpu(buf, W, H, atlas, glyphs, search_s, sb.x + 12, search_ty, sb.w - 26, if (q.len > 0) th.title_fg else th.muted_fg, .regular);
+            const caret_x = @min(sb.x + sb.w - 12, search_end + 1);
+            software.fillRectBlend(buf, W, H, caret_x, sb.y + 6, 2, @intCast(sb.h - 12), th.accent_hi, 235, dmg);
+
+            const list_bottom = eg.list_top + eg.list_h;
+            const scroll = fp.scrollFor(eg.list_h);
+            const row_x_i = modal.x + 14;
+            const row_w_i = modal.w - 28;
+            const first: usize = if (scroll <= 0) 0 else @intCast(@divTrunc(scroll, FONT_ROW_H));
+            for (first..fp.view_len) |i| {
+                const ry = eg.list_top + @as(i32, @intCast(i)) * FONT_ROW_H - scroll;
+                if (ry + FONT_ROW_H <= eg.list_top) continue;
+                if (ry >= list_bottom) break;
+                const is_sel = fp.selected == i;
+                const is_hov = fp.hover_idx == @as(?usize, i);
+                if (is_sel or is_hov) {
+                    software.fillRoundedRectPremult(buf, W, H, row_x_i, ry, row_w_i, FONT_ROW_H - 2, 9, if (is_sel) th.tile_bg else th.row_hover, if (is_sel) 250 else 185, 0, 0, false, null);
+                }
+                const label = fp.rowLabel(i);
+                const is_auto = fp.view[i] == FONT_VIEW_AUTO;
+                blitTextBoundCpu(buf, W, H, atlas, glyphs, label, row_x_i + 12, centerTextY(ry, FONT_ROW_H, glyphs.ascent), row_w_i - 44, if (is_sel) th.hero_word else if (is_auto) th.muted_fg else th.tab_fg, if (is_sel) .bold else .regular);
+                if (is_sel) {
+                    software.fillRoundedRectPremult(buf, W, H, row_x_i + row_w_i - 26, ry + @divTrunc(FONT_ROW_H - 14, 2), 8, 8, 2, th.accent_hi, 255, 0, 0, false, null);
+                }
+            }
+            if (fp.view_len == 0) {
+                blitTextBoundCpu(buf, W, H, atlas, glyphs, "No matching families", modal.x + 18, eg.list_top + 14, modal.w - 36, th.title_fg, .bold);
+                blitTextBoundCpu(buf, W, H, atlas, glyphs, "Enter applies this name or path", modal.x + 18, eg.list_top + 38, modal.w - 36, th.muted_fg, .regular);
+            }
+
+            const content_h = @as(i32, @intCast(fp.view_len)) * FONT_ROW_H;
+            if (content_h > eg.list_h) {
+                const track_h = eg.list_h - 8;
+                const thumb_h = @max(22, @divTrunc(track_h * eg.list_h, content_h));
+                const max_s = @max(1, content_h - eg.list_h);
+                const thumb_y = eg.list_top + 4 + @divTrunc((track_h - thumb_h) * scroll, max_s);
+                software.fillRoundedRectPremult(buf, W, H, modal.x + modal.w - 8, thumb_y, 4, thumb_h, 2, th.accent, 150, 0, 0, false, null);
+            }
+
+            software.fillRectBlend(buf, W, H, modal.x + 16, eg.footer_div_y, @intCast(modal.w - 32), 1, th.divider, 95, dmg);
+            var cbuf: [48]u8 = undefined;
+            const count_s = if (fp.query_len == 0)
+                std.fmt.bufPrint(&cbuf, "{d} families", .{fp.view_len -| 1}) catch ""
+            else
+                std.fmt.bufPrint(&cbuf, "{d} matches", .{fp.view_len}) catch "";
+            blitTextCpu(buf, W, H, atlas, glyphs, count_s, modal.x + 18, centerTextY(eg.cancel_btn.y, eg.cancel_btn.h, glyphs.ascent), th.muted_fg, .regular);
+
+            software.fillRoundedRectPremult(buf, W, H, eg.cancel_btn.x, eg.cancel_btn.y, eg.cancel_btn.w, eg.cancel_btn.h, 8, th.tile_bg, 255, th.keycap_border, 75, false, null);
+            blitTextCpu(buf, W, H, atlas, glyphs, "Cancel", eg.cancel_btn.x + @divTrunc(eg.cancel_btn.w - textWidthPx("Cancel", glyphs.cell_w), 2), centerTextY(eg.cancel_btn.y, eg.cancel_btn.h, glyphs.ascent), th.tab_fg, .regular);
+            software.fillDitherRectPremult(buf, W, H, eg.apply_btn.x, eg.apply_btn.y, eg.apply_btn.w, eg.apply_btn.h, 8, th.accent_hi, 255, th.accent_lo, 255, false, true, 2, 0, null);
+            blitTextCpu(buf, W, H, atlas, glyphs, "Apply", eg.apply_btn.x + @divTrunc(eg.apply_btn.w - textWidthPx("Apply", glyphs.cell_w), 2), centerTextY(eg.apply_btn.y, eg.apply_btn.h, glyphs.ascent), th.accent_fg, .bold);
         } else if (self.color_picker) |*cp| {
             const modal = colorModalBox(win_w, win_h);
             const cg = colorModalGeom(modal);
@@ -4288,6 +4922,11 @@ pub const Menu = struct {
         if (fit.dots) {
             _ = blitTextSliceCpu(buf, W, H, atlas, glyphs, "...", end_x, start_y, fg, style);
         }
+    }
+
+    fn blitTextTailCpu(buf: []u32, W: u32, H: u32, atlas: *const atlas_mod.Atlas, glyphs: gl_mod.GlyphLookupCtx, text: []const u8, start_x: i32, start_y: i32, max_w: i32, fg: u32, style: ft_mod.Style) i32 {
+        const start = fitTextSuffixStart(text, glyphs.cell_w, max_w);
+        return blitTextSliceCpu(buf, W, H, atlas, glyphs, text[start..], start_x, start_y, fg, style);
     }
 };
 
@@ -4453,4 +5092,112 @@ test "window tab settings write expected config keys and values" {
         },
         else => return error.UnexpectedAction,
     }
+}
+
+test "fitTextSuffixStart keeps the tail visible" {
+    // 8 cells of text in a 3-cell field keeps the last three cells.
+    try std.testing.expectEqual(@as(usize, 5), fitTextSuffixStart("abcdefgh", 10, 30));
+    try std.testing.expectEqual(@as(usize, 0), fitTextSuffixStart("abc", 10, 30));
+    // A wide glyph that straddles the cutoff is dropped whole, never split.
+    try std.testing.expectEqual(@as(usize, 4), fitTextSuffixStart("a界界", 10, 20));
+    try std.testing.expectEqual(@as(usize, 3), fitTextSuffixStart("abc", 10, 0));
+}
+
+test "font picker treats paths as custom values" {
+    try std.testing.expect(looksLikeFontPath("/usr/share/fonts/TTF/JetBrainsMono.ttf"));
+    try std.testing.expect(looksLikeFontPath("fonts/My Font.TTC"));
+    try std.testing.expect(looksLikeFontPath("local.otf"));
+    try std.testing.expect(!looksLikeFontPath("JetBrainsMono Nerd Font"));
+    try std.testing.expect(!looksLikeFontPath("Iosevka"));
+}
+
+fn testFamily(name: []const u8) ft_mod.fc.FamilyEntry {
+    var entry = ft_mod.fc.FamilyEntry{ .len = @intCast(name.len) };
+    @memcpy(entry.name[0..name.len], name);
+    return entry;
+}
+
+test "font picker filters, preselects and clamps" {
+    const gpa = std.testing.allocator;
+    var fp = FontPickerState{};
+    defer fp.deinit(gpa);
+    try fp.entries.items.append(gpa, testFamily("Fira Code"));
+    try fp.entries.items.append(gpa, testFamily("JetBrainsMono Nerd Font"));
+    try fp.entries.items.append(gpa, testFamily("Noto Sans"));
+
+    fp.rebuild();
+    try std.testing.expectEqual(@as(usize, 4), fp.view_len); // Automatic + 3
+    try std.testing.expectEqual(FONT_VIEW_AUTO, fp.view[0]);
+
+    fp.selectCurrent("JetBrainsMono Nerd Font");
+    try std.testing.expectEqual(@as(usize, 2), fp.selected);
+    try std.testing.expectEqualStrings("JetBrainsMono Nerd Font", fp.rowValue(fp.selected));
+
+    const q = "nerd";
+    @memcpy(fp.query_buf[0..q.len], q);
+    fp.query_len = q.len;
+    fp.selected = 0;
+    fp.rebuild();
+    try std.testing.expectEqual(@as(usize, 1), fp.view_len); // no Automatic row
+    try std.testing.expectEqualStrings("JetBrainsMono Nerd Font", fp.rowLabel(0));
+    try std.testing.expectEqual(@as(usize, 0), fp.selected);
+
+    // Out-of-range selections clamp instead of indexing past the view.
+    fp.selected = 99;
+    fp.rebuild();
+    try std.testing.expectEqual(@as(usize, 0), fp.selected);
+}
+
+test "font picker commit writes automatic, family and custom path" {
+    const gpa = std.testing.allocator;
+    var m = Menu{};
+    m.open = true;
+
+    // First row is Automatic; committing it clears font-family.
+    m.font_picker = FontPickerState{};
+    const auto_fp = &m.font_picker.?;
+    try auto_fp.entries.items.append(gpa, testFamily("Fira Code"));
+    auto_fp.rebuild();
+    switch (m.commitFontPicker(gpa)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("font-family", cw.key);
+            try std.testing.expectEqualStrings("\"\"", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
+    try std.testing.expect(m.font_picker == null);
+    try std.testing.expectEqualStrings("", m.snap.fontFamily());
+
+    // A picked family is stored with the installed casing.
+    m.font_picker = FontPickerState{};
+    const fam_fp = &m.font_picker.?;
+    try fam_fp.entries.items.append(gpa, testFamily("Fira Code"));
+    try fam_fp.entries.items.append(gpa, testFamily("JetBrainsMono Nerd Font"));
+    fam_fp.rebuild();
+    fam_fp.selected = 2;
+    switch (m.commitFontPicker(gpa)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("\"JetBrainsMono Nerd Font\"", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
+    try std.testing.expectEqualStrings("JetBrainsMono Nerd Font", m.snap.fontFamily());
+
+    // A path-shaped query is applied verbatim instead of being replaced by
+    // the selected family (paths never substring-match an installed family).
+    m.font_picker = FontPickerState{};
+    const path_fp = &m.font_picker.?;
+    try path_fp.entries.items.append(gpa, testFamily("Fira Code"));
+    const path_q = "/tmp/Fira Code.ttf";
+    @memcpy(path_fp.query_buf[0..path_q.len], path_q);
+    path_fp.query_len = path_q.len;
+    path_fp.rebuild();
+    try std.testing.expectEqual(@as(usize, 0), path_fp.view_len);
+    switch (m.commitFontPicker(gpa)) {
+        .write_config => |cw| {
+            try std.testing.expectEqualStrings("\"/tmp/Fira Code.ttf\"", cw.value());
+        },
+        else => return error.UnexpectedAction,
+    }
+    try std.testing.expectEqualStrings("/tmp/Fira Code.ttf", m.snap.fontFamily());
 }
