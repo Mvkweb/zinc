@@ -739,8 +739,12 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             if (!cfg.kitty_gfx or cfg.ascii_only) return null;
             const g = self.placeholderGrid(col, row) orelse return null;
             const cell = self.grid.viewCell(col, row) orelse return null;
-            if (cell_mod.isDefaultColor(cell.fg) or cell_mod.isIndexedColor(cell.fg)) return null;
-            const id = (@as(u32, g.x) << 24) | (cell.fg & 0xFFFFFF);
+            if (cell_mod.isDefaultColor(cell.fg)) return null;
+            const low_id: u32 = if (cell_mod.isIndexedColor(cell.fg))
+                cell_mod.colorIndex(cell.fg)
+            else
+                cell.fg & 0xFFFFFF;
+            const id = (@as(u32, g.x) << 24) | low_id;
             const img = self.images.findImage(id) orelse return null;
             if (!img.visible) return null;
             return .{ .img_id = id, .row = g.r, .col = g.c };
@@ -2995,6 +2999,23 @@ test "kitty unicode placeholder resolve + 16t" {
     sink.len = 0;
     ctx.parse("\x1b[18t");
     try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "[8;24;80t") != null);
+}
+
+test "kitty unicode placeholder resolves indexed image IDs" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    ctx.palette[1] = 0xF7768E;
+    ctx.parse("\x1b_Ga=T,U=1,f=32,s=1,v=1,i=1,q=2;AQID/w==\x1b\\");
+    ctx.parse("\x1b[38;5;1m\u{10EEEE}\u{0305}\u{0305}");
+    try std.testing.expectEqual(@as(u32, 1), ctx.resolvePlaceholder(0, 0).?.img_id);
+
+    ctx.parse("\x1b[39m\u{10EEEE}\u{0305}\u{0305}");
+    try std.testing.expect(ctx.resolvePlaceholder(1, 0) == null);
+
+    ctx.parse("\x1b_Ga=T,U=1,f=32,s=1,v=1,i=33554433,q=2;AQID/w==\x1b\\");
+    ctx.parse("\x1b[38;5;1m\u{10EEEE}\u{0305}\u{0305}\u{030E}");
+    try std.testing.expectEqual(@as(u32, 33554433), ctx.resolvePlaceholder(2, 0).?.img_id);
 }
 
 test "kitty put, request-id, delete matrix" {
