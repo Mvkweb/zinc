@@ -138,6 +138,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         /// DECCKM cursor application mode (DECSET 1): arrows/home/end
         /// report as SS3 (ESC O x) for ncurses apps.
         decckm: bool = false,
+        /// Kitty keyboard progressive-enhancement flags and push/pop stack
+        /// (CSI > flags u, CSI < count u, CSI = flags [; mode] u).
+        kitty_kb: u8 = 0,
+        kitty_kb_stack: [16]u8 = @splat(0),
+        kitty_kb_depth: u8 = 0,
         /// DECSCUSR cursor style override (CSI Ps SP q, nvim mode shapes).
         /// Null = configured default. Blink overridden alongside.
         decscusr_style: ?config_mod.CursorStyle = null,
@@ -1049,7 +1054,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 },
                 .bel => {},
                 .esc_dispatch => |e| self.applyEsc(e),
-                .csi_dispatch => |d| self.applyCsi(d.final, d.params[0..d.count], d.sub[0..d.count], d.priv),
+                .csi_dispatch => |d| self.applyCsi(d.final, d.params[0..d.count], d.sub[0..d.count], d.priv, d.marker),
                 .osc_dispatch => {
                     self.dispatchOsc();
                     self.osc_buf.clearRetainingCapacity();
@@ -1093,13 +1098,48 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             }
         }
 
-        fn applyCsi(self: *Self, final: u8, params: []const u16, sub: []const bool, priv: bool) void {
+        fn applyCsi(self: *Self, final: u8, params: []const u16, sub: []const bool, priv: bool, marker: u8) void {
             const n = struct {
                 fn get(p: []const u16, i: usize, dflt: u16) u16 {
                     if (i < p.len and p[i] != 0) return p[i];
                     return dflt;
                 }
             }.get;
+            if (marker != 0 and final == 'u') {
+                if (cfg.kitty_keyboard) {
+                    const flags: u8 = @intCast(@min(@as(u32, if (params.len > 0) params[0] else 0), 255));
+                    switch (marker) {
+                        '>' => {
+                            if (self.kitty_kb_depth < self.kitty_kb_stack.len) {
+                                self.kitty_kb_stack[self.kitty_kb_depth] = self.kitty_kb;
+                                self.kitty_kb_depth += 1;
+                            }
+                            self.kitty_kb = flags;
+                        },
+                        '<' => {
+                            const pop_n = n(params, 0, 1);
+                            if (pop_n > self.kitty_kb_depth) {
+                                self.kitty_kb_depth = 0;
+                                self.kitty_kb = 0;
+                            } else {
+                                self.kitty_kb_depth -= @intCast(pop_n);
+                                self.kitty_kb = self.kitty_kb_stack[self.kitty_kb_depth];
+                            }
+                        },
+                        '=' => {
+                            const mode = n(params, 1, 1);
+                            switch (mode) {
+                                1 => self.kitty_kb = flags,
+                                2 => self.kitty_kb |= flags,
+                                3 => self.kitty_kb &= ~flags,
+                                else => {},
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                return;
+            }
             switch (final) {
                 'A' => {
                     self.pending_wrap = false;
@@ -1715,7 +1755,10 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 replied = true;
             }
             if (std.mem.indexOf(u8, win, "\x1b[?u") != null) {
-                self.emit("\x1b[?0u"); // kitty keyboard: no progressive flags
+                var kbuf: [16]u8 = undefined;
+                const flags: u8 = if (cfg.kitty_keyboard) self.kitty_kb else 0;
+                const msg = std.mem.print(&kbuf, "\x1b[?{d}u", .{flags}) catch null;
+                if (msg) |m| self.emit(m);
                 replied = true;
             }
             if (hasCsi(win, 'c')) {
@@ -2436,6 +2479,8 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.seen_semantic_prompt = false;
             self.cur_link = 0;
             self.decckm = false;
+            self.kitty_kb = 0;
+            self.kitty_kb_depth = 0;
             self.mouse_mode = .off;
             self.mouse_sgr = false;
             self.decscusr_style = null;
@@ -3239,6 +3284,39 @@ test "decset decckm cursor application mode" {
     try std.testing.expect(ctx.decckm);
     ctx.parse("\x1b[?1l");
     try std.testing.expect(!ctx.decckm);
+}
+
+test "kitty keyboard protocol mode stack and query reply" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    const Sink = struct {
+        buf: [64]u8 = undefined,
+        len: usize = 0,
+        fn cb(user: ?*anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            const n = @min(data.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], data[0..n]);
+            self.len += n;
+        }
+    };
+    var sink = Sink{};
+    ctx.onWrite(Sink.cb, &sink);
+
+    ctx.parse("\x1b[=5u");
+    try std.testing.expectEqual(@as(u8, 5), ctx.kitty_kb);
+    ctx.parse("\x1b[>1u");
+    try std.testing.expectEqual(@as(u8, 1), ctx.kitty_kb);
+    ctx.answerQueries("\x1b[?u");
+    try std.testing.expectEqualStrings("\x1b[?1u", sink.buf[0..sink.len]);
+
+    ctx.parse("\x1b[<u");
+    try std.testing.expectEqual(@as(u8, 5), ctx.kitty_kb);
+    ctx.parse("\x1b[=2;2u");
+    try std.testing.expectEqual(@as(u8, 7), ctx.kitty_kb);
+    ctx.parse("\x1b[=1;3u");
+    try std.testing.expectEqual(@as(u8, 6), ctx.kitty_kb);
+    ctx.parse("\x1bc");
+    try std.testing.expectEqual(@as(u8, 0), ctx.kitty_kb);
 }
 
 test "csi vpa/vpr row motion" {
