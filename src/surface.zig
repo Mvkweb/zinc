@@ -93,6 +93,9 @@ pub fn Surface(comptime cfg: config_mod.Config) type {
         ctx: context_mod.Context(cfg),
         pty_pid: i32 = 0,
         pty_fd: i32 = -1,
+        /// Keep primary padding while a child may be using the alternate
+        /// screen to repaint in response to SIGWINCH.
+        normal_padding_until_ms: i64 = 0,
         pty_out_q: std.ArrayList(u8) = .empty,
         pty_out_off: usize = 0,
         /// Last indium clear-seq observed for this tab (per-tab, so a
@@ -103,6 +106,14 @@ pub fn Surface(comptime cfg: config_mod.Config) type {
         activity: bool = false,
         /// Parked interaction state while this tab is inactive.
         ui: UiState = .{},
+
+        pub fn usesAltPadding(self: *const Self) bool {
+            return self.ctx.alt_active and self.normal_padding_until_ms == 0;
+        }
+
+        pub fn altPaddingDeadline(self: *const Self) i64 {
+            return if (self.ctx.alt_active) self.normal_padding_until_ms else 0;
+        }
 
         pub fn init(gpa: std.mem.Allocator) !*Self {
             const self = try gpa.create(Self);
