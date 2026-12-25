@@ -7,6 +7,8 @@ references/
 
 # Agent configuration
 AGENTS.md
+AGENTS.md.bak
+.agents/
 
 # Local feature notes (unpublished roadmap docs)
 FEATURES.md
