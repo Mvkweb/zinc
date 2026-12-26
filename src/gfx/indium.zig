@@ -13,6 +13,7 @@ const config_mod = @import("../config.zig");
 const motion_mod = @import("../render/motion.zig");
 const base64_mod = @import("../util/base64.zig");
 const pet_mod = @import("pet.zig");
+const globe_mod = @import("globe.zig");
 
 pub const CaptureMode = enum(u8) {
     none = 0,
@@ -204,6 +205,8 @@ pub const LayerSpec = struct {
     delay_ms: f32 = 0,
     capture: CaptureMode = .none,
     tick: bool = false,
+    scroll: bool = false,
+    look: bool = false,
     fx_dur_ms: ?f32 = null,
     sw_trig: ?u8 = null,
     has_ops: bool = false,
@@ -233,6 +236,10 @@ pub const PetState = struct {
     depth: []f32 = &.{}, // CPU rasterizer scratch (wayland.zig)
     generation: u64 = 0,
     gpu_dirty: bool = true,
+    /// Built-in cursor look-at: steers yaw/pitch toward pointer at vsync.
+    look_at_cursor: bool = false,
+    look_target_yaw: f32 = 0,
+    look_target_pitch: f32 = 0,
 
     pub fn deinit(self: *PetState, gpa: std.mem.Allocator) void {
         self.blob.deinit(gpa);
@@ -265,6 +272,18 @@ pub const Layer = struct {
     pill_rad: u8 = 6,
     capture: CaptureMode = .none,
     tick: bool = false,
+    /// Scrollback-anchored inline layer (e.g. fastfetch-style flakefetch).
+    scroll: bool = false,
+    scroll_abs_row: usize = 0,
+    scroll_alt: bool = false,
+    /// Effective screen row and smooth-scroll pixel shift computed per frame.
+    eff_ay: i32 = 0,
+    eff_fy: i32 = 0,
+    /// Intersects viewport (drawn) / within lookahead margin (ticked + GPU active).
+    visible: bool = true,
+    prewarm: bool = true,
+    /// Built-in pet cursor look-at requested on this layer.
+    look_at_cursor: bool = false,
     exiting: bool = false,
     unclipped_w: bool = true,
     unclipped_h: bool = true,
@@ -289,6 +308,8 @@ pub const Layer = struct {
 
     /// 3D pet (mesh op) state, lazily allocated (see PetState).
     pet: ?*PetState = null,
+    /// Self-turning globe (`G` op); its generated rows lead `ops`.
+    globe: ?*globe_mod.Globe = null,
 
     /// Previous frame's drawn screen bounding box (including shadow margin)
     /// for surgical base-grid dirtying.
@@ -302,6 +323,7 @@ pub const Layer = struct {
         self.ops.deinit(gpa);
         self.text_pool.deinit(gpa);
         if (self.bitmap.len > 0) gpa.free(self.bitmap);
+        if (self.globe) |g| g.destroy(gpa);
         if (self.pet) |p| {
             p.deinit(gpa);
             gpa.destroy(p);
@@ -378,6 +400,7 @@ pub const PetPlacement = struct {
 pub fn petPlacement(layers: []const Layer, px: i32, py: i32, cw: i32, ch: i32, win_w: i32, win_h: i32) ?PetPlacement {
     var best: ?*const Layer = null;
     for (layers) |*l| {
+        if (!l.visible) continue;
         const p = l.pet orelse continue;
         if (p.model == null or p.view == null) continue;
         if (best == null or l.z >= best.?.z) best = l;
@@ -389,7 +412,7 @@ pub fn petPlacement(layers: []const Layer, px: i32, py: i32, cw: i32, ch: i32, w
     if (view.w <= 0 or view.h <= 0) return null;
 
     const layer_x = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
-    const layer_y = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
+    const layer_y = py + l.eff_ay * ch + l.eff_fy + @as(i32, @intFromFloat(@round(l.motion.y.value)));
     const rx = layer_x + view.x;
     const ry = layer_y + view.y;
     const clip_w = @min(@as(i32, @intFromFloat(@round(l.motion.clip_w.value))), @as(i32, l.pw));
@@ -435,6 +458,7 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
         /// Single identity shared by EGL and DMA-BUF GPU paths.
         next_pet_generation: u64 = 1,
         last_step_ms: i64 = 0,
+        last_ch: i32 = 20,
 
         const Self = @This();
 
@@ -470,9 +494,16 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
         pub fn settled(self: *const Self) bool {
             if (self.vacated.items.len > 0 or self.dirty) return false;
             for (self.layers.items) |*l| {
+                if (!l.prewarm and !l.exiting) continue;
                 if (l.bitmap_dirty or l.exiting or !l.motion.settled() or l.fx_active) return false;
                 for (l.sw_active) |act| if (act) return false;
+                if (l.globe) |g| if (g.moving()) return false;
                 if (l.pet) |p| {
+                    if (p.look_at_cursor) {
+                        if (@abs(p.player.look_yaw_deg - p.look_target_yaw) > 0.05 or
+                            @abs(p.player.look_pitch_deg - p.look_target_pitch) > 0.05)
+                            return false;
+                    }
                     if (p.model) |*m| {
                         if (p.player.active(m)) return false;
                     }
@@ -483,9 +514,258 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
 
         pub fn anyTicking(self: *const Self) bool {
             for (self.layers.items) |*l| {
-                if (l.tick and !l.exiting) return true;
+                if (l.tick and !l.exiting and l.prewarm) return true;
             }
             return false;
+        }
+
+        /// True when any layer is visible or within the pre-warm lookahead
+        /// margin (drives GPU worker activation: off-screen scroll layers
+        /// park the GPU worker at 0% CPU/GPU).
+        pub fn anyPrewarm(self: *const Self) bool {
+            for (self.layers.items) |*l| {
+                if (l.prewarm or l.exiting) return true;
+            }
+            return false;
+        }
+
+        /// True when any non-scrollback overlay layer is present (blocks
+        /// bare-Escape Settings menu; passive inline scroll layers do not).
+        pub fn anyOverlay(self: *const Self) bool {
+            for (self.layers.items) |*l| {
+                if (!l.scroll) return true;
+            }
+            return false;
+        }
+
+        pub fn anyLookAtCursor(self: *const Self) bool {
+            for (self.layers.items) |*l| {
+                if (!l.visible) continue;
+                if (l.pet) |p| {
+                    if (p.look_at_cursor) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Recompute effective screen Y, visibility, and 2-row lookahead
+        /// pre-warm state for every layer. Zero allocations.
+        pub fn updateVisibility(
+            self: *Self,
+            py: i32,
+            ch: i32,
+            fyshift: i32,
+            win_h: i32,
+            sb_len: usize,
+            view_off: usize,
+            alt_active: bool,
+        ) void {
+            if (ch > 0) self.last_ch = ch;
+            const view_top: usize = sb_len -| view_off;
+            const margin: i32 = @max(1, ch) * 2;
+            for (self.layers.items) |*l| {
+                if (!l.scroll) {
+                    l.eff_ay = l.ay;
+                    l.eff_fy = 0;
+                    l.visible = true;
+                    l.prewarm = true;
+                    continue;
+                }
+                const rel_row: i64 = @as(i64, @intCast(l.scroll_abs_row)) - @as(i64, @intCast(view_top));
+                const eff_ay: i32 = @intCast(std.math.clamp(rel_row, -1_000_000, 1_000_000));
+                l.eff_ay = eff_ay;
+                l.eff_fy = fyshift;
+                if (l.scroll_alt != alt_active) {
+                    l.visible = false;
+                    l.prewarm = false;
+                    continue;
+                }
+                const y: i32 = py + eff_ay * ch + fyshift + @as(i32, @intFromFloat(@round(l.motion.y.value)));
+                const y1: i32 = y + @as(i32, l.ph);
+                const was_prewarm = l.prewarm;
+                l.visible = (y1 > 0 and y < win_h);
+                l.prewarm = (y1 > -margin and y < win_h + margin);
+                if (!was_prewarm and l.prewarm) {
+                    l.bitmap_dirty = true;
+                    if (l.pet) |p| p.gpu_dirty = true;
+                    self.dirty = true;
+                }
+            }
+        }
+
+        /// Update pet look-at yaw/pitch targets from the Wayland pointer
+        /// position (device pixels). Never modifies zoom or view size.
+        pub fn updateLookAt(
+            self: *Self,
+            px: i32,
+            py: i32,
+            cw: i32,
+            ch: i32,
+            ptr_x: i32,
+            ptr_y: i32,
+            ptr_inside: bool,
+        ) void {
+            for (self.layers.items) |*l| {
+                const p = l.pet orelse continue;
+                if (!p.look_at_cursor) continue;
+                if (!l.visible or !ptr_inside) {
+                    p.look_target_yaw = 0;
+                    p.look_target_pitch = 0;
+                    continue;
+                }
+                const v = p.view orelse continue;
+                const lx: i32 = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
+                const ly: i32 = py + l.eff_ay * ch + l.eff_fy + @as(i32, @intFromFloat(@round(l.motion.y.value)));
+                const cx: f32 = @floatFromInt(lx + v.x + @divTrunc(v.w, 2));
+                const cy: f32 = @floatFromInt(ly + v.y + @divTrunc(v.h, 2));
+                const span_x: f32 = @floatFromInt(@max(v.w, 180));
+                const span_y: f32 = @floatFromInt(@max(v.h, 180));
+                const nx = std.math.clamp((@as(f32, @floatFromInt(ptr_x)) - cx) / span_x, -1.0, 1.0);
+                const ny = std.math.clamp((@as(f32, @floatFromInt(ptr_y)) - cy) / span_y, -1.0, 1.0);
+                p.look_target_yaw = nx * 32.0;
+                p.look_target_pitch = -ny * 20.0;
+            }
+        }
+
+        fn removeLayerAt(self: *Self, idx: usize) void {
+            var l = &self.layers.items[idx];
+            if (l.last_drawn) {
+                self.vacated.append(self.gpa, .{
+                    .x = l.last_x,
+                    .y = l.last_y,
+                    .w = l.last_w,
+                    .h = l.last_h,
+                }) catch {};
+            }
+            l.deinit(self.gpa);
+            _ = self.layers.orderedRemove(idx);
+            self.dirty = true;
+        }
+
+        fn scrollRowSpan(self: *const Self, l: *const Layer) usize {
+            const ch: u32 = @intCast(@max(1, self.last_ch));
+            const dy: i32 = @intFromFloat(@round(l.motion.y.target));
+            const bottom_px = dy + @as(i32, l.ph);
+            if (bottom_px <= 0) return 1;
+            const bottom_u: u32 = @intCast(bottom_px);
+            return @max(1, (bottom_u + ch - 1) / ch);
+        }
+
+        /// Called when scrollback ring wraps and drops `n` oldest rows: shift
+        /// scroll-anchored layers and reap any that rolled completely off.
+        pub fn onScrollbackDrop(self: *Self, n: usize) void {
+            if (n == 0 or self.layers.items.len == 0) return;
+            var removed = false;
+            var i: usize = 0;
+            while (i < self.layers.items.len) {
+                var l = &self.layers.items[i];
+                if (!l.scroll) {
+                    i += 1;
+                    continue;
+                }
+                if (l.scroll_abs_row < n) {
+                    self.removeLayerAt(i);
+                    removed = true;
+                    continue;
+                }
+                l.scroll_abs_row -= n;
+                i += 1;
+            }
+            if (removed and self.layers.items.len == 0) self.cleared_seq +%= 1;
+        }
+
+        /// CSI 2J / 3J: drop scroll-anchored layers on the active screen whose
+        /// text was erased. Keeps scrollback-only layers on 2J, drops all active-
+        /// screen scroll layers on 3J when scrollback is cleared, and leaves
+        /// non-scroll TUI overlays alone.
+        pub fn onEraseDisplay(self: *Self, sb_len: usize, alt_active: bool, clear_scrollback: bool) void {
+            if (self.layers.items.len == 0) return;
+            var removed = false;
+            var i: usize = 0;
+            while (i < self.layers.items.len) {
+                const l = &self.layers.items[i];
+                if (!l.scroll or l.scroll_alt != alt_active) {
+                    i += 1;
+                    continue;
+                }
+                const overlaps_screen = l.scroll_abs_row + self.scrollRowSpan(l) > sb_len;
+                if (clear_scrollback or overlaps_screen) {
+                    self.removeLayerAt(i);
+                    removed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            if (removed) self.cleared_seq +%= 1;
+        }
+
+        /// CSI 0J: erase from (row, col) to end of screen. From (0, 0) this
+        /// erases the entire visible screen; from a lower row (e.g. a shell
+        /// redrawing below its prompt) it only drops scroll layers anchored at
+        /// or below `row`, so prompt edits never clip a card above.
+        pub fn onEraseFromRow(self: *Self, sb_len: usize, alt_active: bool, row: u16, col: u16) void {
+            if (self.layers.items.len == 0) return;
+            if (row == 0 and col == 0) {
+                self.onEraseDisplay(sb_len, alt_active, false);
+                return;
+            }
+            const start_abs = sb_len + @as(usize, row);
+            var removed = false;
+            var i: usize = 0;
+            while (i < self.layers.items.len) {
+                const l = &self.layers.items[i];
+                if (l.scroll and l.scroll_alt == alt_active and l.scroll_abs_row >= start_abs) {
+                    self.removeLayerAt(i);
+                    removed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            if (removed) self.cleared_seq +%= 1;
+        }
+
+        /// CSI 1J: erase from start of screen through `row`.
+        pub fn onEraseToRow(self: *Self, sb_len: usize, alt_active: bool, row: u16, screen_rows: u16) void {
+            if (self.layers.items.len == 0) return;
+            if (@as(usize, row) + 1 >= @as(usize, screen_rows)) {
+                self.onEraseDisplay(sb_len, alt_active, false);
+                return;
+            }
+            const end_abs = sb_len + @as(usize, row) + 1;
+            var removed = false;
+            var i: usize = 0;
+            while (i < self.layers.items.len) {
+                const l = &self.layers.items[i];
+                if (l.scroll and l.scroll_alt == alt_active and
+                    l.scroll_abs_row >= sb_len and
+                    l.scroll_abs_row + self.scrollRowSpan(l) <= end_abs)
+                {
+                    self.removeLayerAt(i);
+                    removed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            if (removed) self.cleared_seq +%= 1;
+        }
+
+        /// Leaving alt-screen drops alt overlays and alt scroll layers, while
+        /// preserving primary-screen scroll layers so inline cards survive
+        /// running a TUI like nvim or less.
+        pub fn clearAlt(self: *Self) void {
+            var removed = false;
+            var i: usize = 0;
+            while (i < self.layers.items.len) {
+                const l = &self.layers.items[i];
+                if (!l.scroll or l.scroll_alt) {
+                    self.removeLayerAt(i);
+                    removed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            self.finished_exits.clearRetainingCapacity();
+            if (removed) self.cleared_seq +%= 1;
         }
 
         pub fn findLayer(self: *Self, id: u16) ?*Layer {
@@ -617,6 +897,10 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
             var i: usize = 0;
             while (i < self.layers.items.len) {
                 var l = &self.layers.items[i];
+                if (!l.prewarm and !l.exiting) {
+                    i += 1;
+                    continue;
+                }
                 l.motion.step(now_ms);
                 if (l.fx_active) {
                     l.fx_elapsed_ms += dt_ms;
@@ -636,10 +920,30 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                         act.* = false;
                     }
                 }
+                if (l.globe) |g| if (g.step(dt_ms)) {
+                    g.draw(self.gpa, &l.ops) catch {};
+                    l.bitmap_dirty = true;
+                };
                 if (l.pet) |p| {
+                    var look_moved = false;
+                    if (p.look_at_cursor) {
+                        const dyaw = p.look_target_yaw - p.player.look_yaw_deg;
+                        const dpitch = p.look_target_pitch - p.player.look_pitch_deg;
+                        if (@abs(dyaw) > 0.05 or @abs(dpitch) > 0.05) {
+                            const alpha = 1.0 - @exp(-dt_ms * 0.014);
+                            p.player.look_yaw_deg += dyaw * alpha;
+                            p.player.look_pitch_deg += dpitch * alpha;
+                            look_moved = true;
+                        } else if (p.player.look_yaw_deg != p.look_target_yaw or p.player.look_pitch_deg != p.look_target_pitch) {
+                            p.player.look_yaw_deg = p.look_target_yaw;
+                            p.player.look_pitch_deg = p.look_target_pitch;
+                            look_moved = true;
+                        }
+                    }
                     if (p.model) |*model| {
-                        if (p.player.active(model)) {
-                            p.player.step(model, dt_ms / 1000.0);
+                        const anim_active = p.player.active(model);
+                        if (anim_active) p.player.step(model, dt_ms / 1000.0);
+                        if (anim_active or look_moved) {
                             self.petEnsureMats(l);
                             l.bitmap_dirty = true;
                             p.gpu_dirty = true;
@@ -668,6 +972,10 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
         /// Handle an APC payload starting with `'I'` (after stripping `'I'`).
         /// Returns true if state changed and needs rendering / reply.
         pub fn dispatch(self: *Self, payload: []const u8) bool {
+            return self.dispatchAt(payload, 0, false);
+        }
+
+        pub fn dispatchAt(self: *Self, payload: []const u8, sb_len: usize, alt_active: bool) bool {
             if (payload.len < 2 or payload[0] != 'I') return false;
             if (payload.len > cfg.indium_max_payload) return false;
 
@@ -929,6 +1237,10 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                         }
                     } else if (std.mem.eql(u8, k, "tick")) {
                         spec.tick = !std.mem.eql(u8, v, "0");
+                    } else if (std.mem.eql(u8, k, "scroll")) {
+                        spec.scroll = !std.mem.eql(u8, v, "0");
+                    } else if (std.mem.eql(u8, k, "look")) {
+                        spec.look = !std.mem.eql(u8, v, "0");
                     } else if (std.mem.eql(u8, k, "fx")) {
                         spec.fx_dur_ms = std.fmt.parseFloat(f32, v) catch null;
                     } else if (std.mem.eql(u8, k, "sw")) {
@@ -950,6 +1262,8 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                         .cw = has_cw,
                         .ch = has_ch,
                     },
+                    sb_len,
+                    alt_active,
                 );
                 return true;
             }
@@ -1004,7 +1318,7 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
             }
         }
 
-        fn upsertLayer(self: *Self, spec: LayerSpec, ops_raw: []const u8, flags: SetFlags) void {
+        fn upsertLayer(self: *Self, spec: LayerSpec, ops_raw: []const u8, flags: SetFlags, sb_len: usize, alt_active: bool) void {
             const existing = self.findLayer(spec.id);
             const is_new = existing == null;
             var l: *Layer = if (existing) |el| el else blk: {
@@ -1018,6 +1332,11 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                 l.z = spec.z;
                 l.ax = spec.ax;
                 l.ay = spec.ay;
+                l.eff_ay = spec.ay;
+                l.scroll = spec.scroll;
+                l.scroll_alt = alt_active;
+                l.scroll_abs_row = if (spec.scroll) sb_len + @as(usize, @intCast(@max(0, spec.ay))) else 0;
+                l.look_at_cursor = spec.look;
                 l.pw = spec.pw;
                 l.ph = spec.ph;
                 l.radius = spec.radius;
@@ -1128,6 +1447,7 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                         const m = op.mesh;
                         if (self.ensurePet(l)) |p| {
                             p.view = .{ .x = m.x, .y = m.y, .w = m.w, .h = m.h };
+                            p.look_at_cursor = l.look_at_cursor;
                             p.player.yaw_deg = m.yaw_deg;
                             p.player.pitch_deg = std.math.clamp(m.pitch_deg, -85, 85);
                             p.player.zoom = std.math.clamp(m.zoom, 0.1, 8);
@@ -1146,6 +1466,8 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
         fn parseOps(self: *Self, l: *Layer, ops_raw: []const u8) void {
             l.ops.clearRetainingCapacity();
             l.text_pool.clearRetainingCapacity();
+            if (l.globe) |g| g.destroy(self.gpa);
+            l.globe = null;
             if (ops_raw.len == 0) return;
 
             var it = std.mem.tokenizeScalar(u8, ops_raw, '|');
@@ -1166,10 +1488,21 @@ pub fn Registry(comptime cfg: config_mod.Config) type {
                     'K' => if (parseClipSet(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
                     'F' => if (parseDitherFx(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
                     'M' => if (parseMeshOp(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
+                    'G' => self.parseGlobeOp(l, op_str[2..]),
                     'W' => if (parseSwitchToggle(op_str[2..])) |op| l.ops.append(self.gpa, op) catch {},
                     else => {},
                 }
             }
+            if (l.globe) |g| g.draw(self.gpa, &l.ops) catch {};
+        }
+
+        /// One globe per layer. It replaces the ops before it, so apps can
+        /// lead with a still one for a Zinc that doesn't know `G`.
+        fn parseGlobeOp(self: *Self, l: *Layer, rest: []const u8) void {
+            if (l.globe != null) return;
+            const spec = globe_mod.Spec.parse(rest) orelse return;
+            l.globe = globe_mod.Globe.create(self.gpa, spec) catch return;
+            l.ops.clearRetainingCapacity();
         }
 
         fn parseTextOp(self: *Self, l: *Layer, rest: []const u8) void {
@@ -1526,4 +1859,128 @@ test "ordinary layers stay small: pet state is lazy" {
     // Guard the lazy design: ordinary layers pay one pointer.
     try std.testing.expect(@sizeOf(Layer) < 512);
     try std.testing.expect(@sizeOf(PetState) > @sizeOf(Layer) / 2);
+}
+
+test "scrollback-anchored layer pauses off-screen, pre-warms at margin, and reaps on drop" {
+    var reg = Registry(.{}).init(std.testing.allocator);
+    defer reg.deinit();
+
+    // Anchor at sb_len=10, ay=2 -> scroll_abs_row=12, height=100px (5 rows at ch=20).
+    try std.testing.expect(reg.dispatchAt("I;s;id=7;ax=0;ay=2;pw=300;ph=100;scroll=1;look=1|M,0,0,100,100,180,0,1,dcdccc,idle", 10, false));
+    try std.testing.expect(!reg.anyOverlay());
+    try std.testing.expect(reg.anyLookAtCursor());
+
+    // Initially visible on screen (view_top=10, eff_ay=2, y=40..140 inside win_h=400).
+    reg.updateVisibility(0, 20, 0, 400, 10, 0, false);
+    const l = reg.findLayer(7).?;
+    try std.testing.expectEqual(@as(usize, 12), l.scroll_abs_row);
+    try std.testing.expectEqual(@as(i32, 2), l.eff_ay);
+    try std.testing.expect(l.visible);
+    try std.testing.expect(l.prewarm);
+    try std.testing.expect(reg.anyPrewarm());
+
+    // Look-at steers toward pointer on the right without mutating zoom.
+    reg.updateLookAt(0, 0, 10, 20, 400, 90, true);
+    const p = l.pet.?;
+    try std.testing.expect(p.look_target_yaw > 10.0);
+    try std.testing.expectEqual(@as(f32, 1.0), p.player.zoom);
+    reg.step(1000);
+    reg.step(1016);
+    try std.testing.expect(p.player.look_yaw_deg > 0.0);
+
+    // Scroll 12 rows past the layer: view_top=22 -> eff_ay=-10, y=-200, y1=-100 < -40 margin.
+    reg.updateVisibility(0, 20, 0, 400, 22, 0, false);
+    try std.testing.expect(!l.visible);
+    try std.testing.expect(!l.prewarm);
+    try std.testing.expect(!reg.anyPrewarm());
+
+    // Scroll back within 2-row lookahead margin (view_top=18 -> eff_ay=-6, y=-120, y1=-20 > -40).
+    reg.updateVisibility(0, 20, 0, 400, 18, 0, false);
+    try std.testing.expect(!l.visible);
+    try std.testing.expect(l.prewarm);
+    try std.testing.expect(reg.anyPrewarm());
+
+    // Entering alt-screen hides primary-screen scroll layers completely.
+    reg.updateVisibility(0, 20, 0, 400, 10, 0, true);
+    try std.testing.expect(!l.visible);
+    try std.testing.expect(!l.prewarm);
+
+    // Scrollback wrap eviction reaps the layer once its anchor row drops.
+    reg.onScrollbackDrop(10);
+    try std.testing.expectEqual(@as(usize, 2), reg.findLayer(7).?.scroll_abs_row);
+    reg.onScrollbackDrop(3);
+    try std.testing.expect(reg.findLayer(7) == null);
+}
+
+test "globe op replaces its fallback, turns, and stops off-screen" {
+    const config: config_mod.Config = .{};
+    const gpa = std.testing.allocator;
+    var reg = Registry(config).init(gpa);
+    defer reg.deinit();
+    try std.testing.expect(reg.dispatch("I;s;id=5;pw=200;ph=200|L,1,1,1,1,ffffff,255|G,0,0,2,30,0,18,6,0,0,ffffff,255,ffffff,158,ffffff,178|L,9,9,1,1,ffffff,255"));
+    const l = reg.findLayer(5).?;
+    try std.testing.expectEqual(l.globe.?.op_count + 1, l.ops.items.len);
+    try std.testing.expectEqual(@as(i32, 9), l.ops.items[l.ops.items.len - 1].line.x);
+    try std.testing.expect(!reg.settled());
+    const spin = l.globe.?.spec.spin_deg;
+    reg.step(1000);
+    reg.step(1050);
+    try std.testing.expect(l.globe.?.spec.spin_deg != spin);
+    l.prewarm = false;
+    const parked = l.globe.?.spec.spin_deg;
+    reg.step(1100);
+    try std.testing.expectEqual(parked, l.globe.?.spec.spin_deg);
+    // New ops without a globe drop it.
+    _ = reg.dispatch("I;s;id=5|L,1,1,1,1,ffffff,255");
+    try std.testing.expect(reg.findLayer(5).?.globe == null);
+}
+
+test "eraseDisplay drops visible scroll layers, preserves scrollback on 2J, and wipes all on 3J" {
+    var reg = Registry(.{}).init(std.testing.allocator);
+    defer reg.deinit();
+    reg.last_ch = 20;
+
+    // Layer 1: completely in scrollback (rows 0..5, sb_len=20).
+    try std.testing.expect(reg.dispatchAt("I;s;id=1;ay=0;pw=100;ph=100;scroll=1", 0, false));
+    // Layer 2: straddles scrollback and live screen (rows 17..22, sb_len=20).
+    try std.testing.expect(reg.dispatchAt("I;s;id=2;ay=0;pw=100;ph=100;scroll=1", 17, false));
+    // Layer 3: on the live screen (rows 22..27, sb_len=20).
+    try std.testing.expect(reg.dispatchAt("I;s;id=3;ay=2;pw=100;ph=100;scroll=1", 20, false));
+    // Layer 4: non-scroll overlay (must survive 2J/3J).
+    try std.testing.expect(reg.dispatchAt("I;s;id=4;ay=0;pw=100;ph=100", 20, false));
+
+    const seq0 = reg.cleared_seq;
+    // CSI 0J from a prompt below layer 3 leaves layer 3 alone.
+    reg.onEraseFromRow(20, false, 8, 0);
+    try std.testing.expect(reg.findLayer(3) != null);
+    try std.testing.expectEqual(seq0, reg.cleared_seq);
+
+    // CSI 2J clears layers 2 and 3 (overlapping live screen), keeps 1 (scrollback) and 4 (overlay).
+    reg.onEraseDisplay(20, false, false);
+    try std.testing.expect(reg.findLayer(1) != null);
+    try std.testing.expect(reg.findLayer(2) == null);
+    try std.testing.expect(reg.findLayer(3) == null);
+    try std.testing.expect(reg.findLayer(4) != null);
+    try std.testing.expect(reg.cleared_seq != seq0);
+
+    // CSI 3J (with scrollback clear) removes layer 1 too, keeps overlay 4.
+    const seq1 = reg.cleared_seq;
+    reg.onEraseDisplay(20, false, true);
+    try std.testing.expect(reg.findLayer(1) == null);
+    try std.testing.expect(reg.findLayer(4) != null);
+    try std.testing.expect(reg.cleared_seq != seq1);
+
+    // CSI 0J from (0, 0) acts like CSI 2J for visible scroll layers.
+    try std.testing.expect(reg.dispatchAt("I;s;id=5;ay=0;pw=100;ph=100;scroll=1", 10, false));
+    reg.onEraseFromRow(10, false, 0, 0);
+    try std.testing.expect(reg.findLayer(5) == null);
+
+    // clearAlt preserves primary scroll layers while removing alt layers and overlays.
+    try std.testing.expect(reg.dispatchAt("I;s;id=6;ay=0;pw=100;ph=100;scroll=1", 10, false));
+    try std.testing.expect(reg.dispatchAt("I;s;id=7;ay=0;pw=100;ph=100;scroll=1", 0, true));
+    reg.clearAlt();
+    try std.testing.expect(reg.findLayer(6) != null);
+    try std.testing.expect(reg.findLayer(7) == null);
+    try std.testing.expect(reg.findLayer(4) == null);
+    try std.testing.expect(!reg.anyOverlay());
 }

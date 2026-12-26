@@ -705,6 +705,9 @@ pub const Player = struct {
     finished: bool = false, // non-looping anim reached its end
     yaw_deg: f32 = 180,
     pitch_deg: f32 = 0,
+    /// Additive cursor look-at offset (degrees), smoothed locally at vsync.
+    look_yaw_deg: f32 = 0,
+    look_pitch_deg: f32 = 0,
     spin: bool = false,
     spin_speed_deg: f32 = 24,
     zoom: f32 = 1,
@@ -858,9 +861,61 @@ pub const Player = struct {
             Envelope{ .min = self.frame_min, .max = self.frame_max }
         else
             self.targetEnvelope(model);
-        frameWithBounds(model, world_out, env.min, env.max, self.yaw_deg, self.pitch_deg, aspect, self.zoom, mvp_out, nrm_out);
+        var yaw = self.yaw_deg;
+        var pitch = self.pitch_deg;
+        if (self.look_yaw_deg != 0 or self.look_pitch_deg != 0) {
+            if (headBone(model)) |head| {
+                // A head alone nods less, or a hat's brim hides the face.
+                turnHead(model, world_out, head, yaw, pitch, self.look_yaw_deg, self.look_pitch_deg * 0.4);
+            } else {
+                yaw += self.look_yaw_deg;
+                pitch += self.look_pitch_deg;
+            }
+        }
+        pitch = std.math.clamp(pitch, -85.0, 85.0);
+        frameWithBounds(model, world_out, env.min, env.max, yaw, pitch, aspect, self.zoom, mvp_out, nrm_out);
     }
 };
+
+/// The bone that looks at the cursor: the one closest to the root whose name
+/// says head. Models without one turn as a whole.
+pub fn headBone(model: *const Model) ?usize {
+    // Parents precede children, so an exact name wins over "head_wear" and
+    // the first partial match is the outermost.
+    for (model.bones, 0..) |bone, i| {
+        if (std.ascii.eqlIgnoreCase(bone.name, "head")) return i;
+    }
+    for (model.bones, 0..) |bone, i| {
+        if (std.ascii.findIgnoreCase(bone.name, "head") != null) return i;
+    }
+    return null;
+}
+
+/// Turn `head` and everything attached to it about the neck, by an angle
+/// measured from the viewer, so it follows the cursor at any body yaw.
+fn turnHead(model: *const Model, world: []Mat4, head: usize, yaw: f32, pitch: f32, look_yaw: f32, look_pitch: f32) void {
+    const base = eulerZYXdeg(pitch, yaw, 0);
+    // A pure rotation, so the transpose undoes it.
+    var undo = base;
+    for (0..3) |c| for (0..3) |r| {
+        undo[c * 4 + r] = base[r * 4 + c];
+    };
+    const turn = matMul(undo, eulerZYXdeg(pitch + look_pitch, yaw + look_yaw, 0));
+    const neck = [3]f32{ world[head][12], world[head][13], world[head][14] };
+    const about = matMul(
+        matTranslation(neck[0], neck[1], neck[2]),
+        matMul(turn, matTranslation(-neck[0], -neck[1], -neck[2])),
+    );
+    for (model.bones, 0..) |_, i| {
+        var at: i64 = @intCast(i);
+        // Parents precede children, so this walk always ends.
+        while (at > @as(i64, @intCast(head))) {
+            const parent = model.bones[@intCast(at)].parent;
+            at = if (parent < at) parent else -1;
+        }
+        if (at == @as(i64, @intCast(head))) world[i] = matMul(about, world[i]);
+    }
+}
 
 /// Build per-bone MVP + normal matrices using the active animation's
 /// fit envelope (`null` = rest bounds).
@@ -915,22 +970,16 @@ fn frameWithBounds(
     const half_y = (bmax[1] - bmin[1]) * 0.5 * s;
     const half_z = (bmax[2] - bmin[2]) * 0.5 * s;
     const cy = half_y;
-    // Projected extents come from the actual rotation matrix. The
-    // envelope is centered at the view origin on every axis (X/Z by
-    // `pre`, Y by the -cy offset in rot_about), so the projected
-    // depth extent directly gives the orthographic half-depth.
+    // Rotation-invariant bounding sphere radius of the envelope box:
+    // orbiting or looking toward the cursor never shrinks or grows the
+    // pet, while every corner still stays inside NDC at arbitrary angles.
     const rot = eulerZYXdeg(pitch_deg, yaw_deg, 0);
-    const projected = projectedHalfExtents(rot, .{ half_x, half_y, half_z });
-    const w_view = projected[0];
-    const h_view = projected[1];
-    // 8% slack for between-sample animation excursions and keyframe
-    // overshoot; the envelope already covers the sampled extremes.
-    // Padding reduces framing changes but does not guarantee
-    // containment between samples.
-    const fit_h = @max(h_view, w_view / @max(aspect, 0.05)) * 1.08;
+    const bound_r = @sqrt(half_x * half_x + half_y * half_y + half_z * half_z);
+    // 6% slack for between-sample animation excursions and keyframe overshoot.
+    const fit_h = @max(bound_r, bound_r / @max(aspect, 0.05)) * 1.06;
     const hh: f32 = fit_h / @max(zoom, 0.05);
     const hw: f32 = hh * @max(aspect, 0.05);
-    const half_d = @max(@as(f32, 0.01), projected[2] * 1.08 + 0.01);
+    const half_d = @max(@as(f32, 0.01), bound_r * 1.08 + 0.01);
     const rot_about = matMul(rot, matTranslation(0, -cy, 0));
     const vp = matMul(orthoProj(hw, hh, half_d), matMul(rot_about, pre));
 
@@ -1118,17 +1167,17 @@ test "frameMatrices places stacked bones in ortho NDC" {
     evalWorld(&model, null, 0, null, 0, 1, &world);
     frameMatrices(&model, &world, null, 180, 0, 1.0, 1.0, &mvp, &nrm);
 
-    // s = 24/16 = 1.5; half_y = 12, fit_h = 12 * 1.08 = 12.96.
-    // bone0 quad y 0..8 -> scaled 0..12 -> centered -12..0 -> NDC -12/12.96..0
+    // s = 24/16 = 1.5; half_x = 6, half_y = 12, bound_r = sqrt(180), fit_h = bound_r * 1.06.
+    const fit_h = @sqrt(@as(f32, 180.0)) * 1.06;
     const lo = transformPoint(mvp[0], .{ 0, 0, 0 });
     const hi = transformPoint(mvp[0], .{ 0, 8, 0 });
-    try std.testing.expect(approx(lo[1], -12.0 / 12.96));
+    try std.testing.expect(approx(lo[1], -12.0 / fit_h));
     try std.testing.expect(approx(hi[1], 0.0));
-    // bone1 quad y 8..16 -> scaled/centered 0..12 -> NDC 0..12/12.96
+    // bone1 quad y 8..16 -> scaled/centered 0..12 -> NDC 0..12/fit_h
     const lo1 = transformPoint(mvp[1], .{ 0, 0, 0 });
     const hi1 = transformPoint(mvp[1], .{ 0, 8, 0 });
     try std.testing.expect(approx(lo1[1], 0.0));
-    try std.testing.expect(approx(hi1[1], 12.0 / 12.96));
+    try std.testing.expect(approx(hi1[1], 12.0 / fit_h));
 }
 
 test "computeFitBounds covers animated extremes so framing never clips" {
@@ -1519,6 +1568,32 @@ test "frameMatrices contains envelope corners in NDC at arbitrary angles" {
     }
 }
 
+test "frameMatrices keeps constant scale while orbiting yaw" {
+    var bones = [_]Bone{.{ .name = "root" }};
+    const world = [_]Mat4{matIdentity()};
+    const model = Model{
+        .bones = bones[0..],
+        .bounds_min = .{ -8, 0, -4 },
+        .bounds_max = .{ 8, 24, 4 },
+        .height = 24,
+    };
+    var mvp0: [1]Mat4 = undefined;
+    var nrm0: [1]Mat4 = undefined;
+    frameMatrices(&model, &world, null, 0, 0, 1.0, 1.0, &mvp0, &nrm0);
+    const top0 = transformPoint(mvp0[0], .{ 0, 24, 0 });
+    const bot0 = transformPoint(mvp0[0], .{ 0, 0, 0 });
+    const span0 = @abs(top0[1] - bot0[1]);
+
+    for ([_]f32{ 30, 45, 90, 135, 180 }) |yaw| {
+        var mvp: [1]Mat4 = undefined;
+        var nrm: [1]Mat4 = undefined;
+        frameMatrices(&model, &world, null, yaw, 0, 1.0, 1.0, &mvp, &nrm);
+        const top = transformPoint(mvp[0], .{ 0, 24, 0 });
+        const bot = transformPoint(mvp[0], .{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(span0, @abs(top[1] - bot[1]), 1e-4);
+    }
+}
+
 test "computeRestBounds follows the bone hierarchy" {
     const gpa = std.testing.allocator;
 
@@ -1757,4 +1832,37 @@ test "decodeBlob rejects junk and truncation" {
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.InvalidBlob, decodeBlob(gpa, "hello world"));
     try std.testing.expectError(error.InvalidBlob, decodeBlob(gpa, "ZPK1"));
+}
+
+test "looking at the cursor turns the head and leaves the body still" {
+    var bones = [_]Bone{
+        .{ .name = "root" },
+        .{ .name = "Head", .parent = 0, .rest_pos = .{ 0, 10, 0 } },
+        .{ .name = "hat", .parent = 1, .rest_pos = .{ 0, 5, 0 } },
+        .{ .name = "tail", .parent = 0, .rest_pos = .{ 0, 2, 3 } },
+    };
+    var model: Model = .{ .bones = &bones, .bounds_min = .{ -4, 0, -4 }, .bounds_max = .{ 4, 20, 4 }, .height = 20 };
+    var world: [4]Mat4 = undefined;
+    var still: [4]Mat4 = undefined;
+    var turned: [4]Mat4 = undefined;
+    var nrm: [4]Mat4 = undefined;
+    var player: Player = .{ .yaw_deg = 200, .pitch_deg = 10 };
+    player.selectInitialAnim(&model, null);
+    player.computeMats(&model, 1, &world, &still, &nrm);
+    player.look_yaw_deg = 30;
+    player.look_pitch_deg = 0;
+    player.computeMats(&model, 1, &world, &turned, &nrm);
+    try std.testing.expectEqual(still[0], turned[0]);
+    try std.testing.expectEqual(still[3], turned[3]);
+    // The neck stays put; the front of the head swings.
+    for (transformPoint(still[1], .{ 0, 0, 0 }), transformPoint(turned[1], .{ 0, 0, 0 })) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+    const nose: Vec3 = .{ 0, 0, -4 };
+    try std.testing.expect(@abs(transformPoint(still[1], nose)[0] - transformPoint(turned[1], nose)[0]) > 0.05);
+    // The head ends up exactly where turning the whole model used to point it.
+    bones[1].name = "skull";
+    var whole: [4]Mat4 = undefined;
+    player.computeMats(&model, 1, &world, &whole, &nrm);
+    const nose_dir = transformDir(whole[1], .{ 0, 0, -1 });
+    for (nose_dir, transformDir(turned[1], .{ 0, 0, -1 })) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-4);
+    try std.testing.expect(!std.meta.eql(still[0], whole[0]));
 }

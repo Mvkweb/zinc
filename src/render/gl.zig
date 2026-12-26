@@ -1079,8 +1079,9 @@ pub const Renderer = struct {
 
         for (order[0..n]) |idx| {
             const l = &layers[idx];
+            if (!l.visible) continue;
             const rx: f32 = @floatFromInt(px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value))));
-            const ry: f32 = @floatFromInt(py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value))));
+            const ry: f32 = @floatFromInt(py + l.eff_ay * ch + l.eff_fy + @as(i32, @intFromFloat(@round(l.motion.y.value))));
             const clip_w: f32 = @floatFromInt(@min(@as(i32, l.pw), @max(0, @as(i32, @intFromFloat(@round(l.motion.clip_w.value))))));
             const clip_h: f32 = @floatFromInt(@min(@as(i32, l.ph), @max(0, @as(i32, @intFromFloat(@round(l.motion.clip_h.value))))));
             const op: u8 = @intFromFloat(std.math.clamp(@round(l.motion.opacity.value), 0.0, 255.0));

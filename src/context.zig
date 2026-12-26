@@ -1064,7 +1064,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 .apc_dispatch => {
                     const buf = self.kitty_b64.items;
                     if (buf.len >= 2 and buf[0] == 'I') {
-                        if (cfg.indium) _ = self.indium.dispatch(buf);
+                        if (cfg.indium) _ = self.indium.dispatchAt(buf, self.grid.sb_len, self.alt_active);
                     } else if (cfg.kitty_gfx) {
                         self.dispatchKitty();
                     }
@@ -1352,7 +1352,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         /// Back to the main screen, restoring the saved cursor and pre-alt DECSCUSR.
         fn exitAlt(self: *Self) void {
             if (!self.alt_active) return;
-            if (cfg.indium) self.indium.clear();
+            if (cfg.indium) self.indium.clearAlt();
             self.grid.swapAlt();
             self.alt_active = false;
             self.cursor_col = @min(self.alt_saved_col, self.grid.cols -| 1);
@@ -2283,7 +2283,9 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 }
             }
             if (self.scroll_top == 0 and self.scroll_bot == self.grid.rows - 1) {
+                const sb_was_full = !self.alt_active and cfg.scrollback_cap > 0 and self.grid.sb_len >= cfg.scrollback_cap;
                 self.grid.scrollUp(!self.alt_active);
+                if (cfg.indium and sb_was_full) self.indium.onScrollbackDrop(1);
                 self.cursor_row = self.scroll_bot;
                 self.shiftPlacements(0, self.grid.rows -| 1, true);
                 return;
@@ -2399,18 +2401,21 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             const blank = self.penBlank();
             switch (mode) {
                 0 => { // cursor -> end
+                    if (cfg.indium) self.indium.onEraseFromRow(self.grid.sb_len, self.alt_active, self.cursor_row, self.cursor_col);
                     const row = self.grid.rowSlice(self.cursor_row);
                     @memset(row[self.cursor_col..], blank);
                     var r: u16 = self.cursor_row + 1;
                     while (r < self.grid.rows) : (r += 1) @memset(self.grid.rowSlice(r), blank);
                 },
                 1 => { // start -> cursor
+                    if (cfg.indium) self.indium.onEraseToRow(self.grid.sb_len, self.alt_active, self.cursor_row, self.grid.rows);
                     var r: u16 = 0;
                     while (r < self.cursor_row) : (r += 1) @memset(self.grid.rowSlice(r), blank);
                     @memset(self.grid.rowSlice(self.cursor_row)[0 .. self.cursor_col + 1], blank);
                 },
                 2, 3 => {
                     self.clearKittyPlacements(self.alt_active);
+                    if (cfg.indium) self.indium.onEraseDisplay(self.grid.sb_len, self.alt_active, mode == 3 and cfg.scrollback_clear_on_ed3);
                     self.grid.clearScreen(blank);
                     if (mode == 3 and cfg.scrollback_clear_on_ed3) self.grid.clearScrollback();
                     self.in_prompt = false;
@@ -2619,7 +2624,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         pub fn canOpenMenuOnBareEscape(self: *const Self) bool {
             if (!cfg.indium) return false;
             if (self.alt_active) return false;
-            if (self.indium.layers.items.len > 0) return false;
+            if (self.indium.anyOverlay()) return false;
             if (self.mouse_mode != .off) return false;
             if (self.seen_semantic_prompt) {
                 if (!self.in_prompt) return false;

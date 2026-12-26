@@ -163,6 +163,11 @@ pub const LayerParams = struct {
     delay_ms: f32 = 0,
     capture: Capture = .none,
     tick: bool = false,
+    /// Anchor layer to absolute scrollback row (scrolls with terminal output
+    /// and pauses when scrolled off-screen).
+    scroll: bool = false,
+    /// Enable built-in pet cursor look-at at vsync (zero PTY traffic).
+    look: bool = false,
     fx_dur_ms: ?f32 = null,
     sw_trig: ?u8 = null,
 };
@@ -217,6 +222,8 @@ pub fn writeSetHeader(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, p: LayerP
         p.capture.wireName(),
         @intFromBool(p.tick),
     });
+    if (p.scroll) try buf.appendSlice(gpa, ";scroll=1");
+    if (p.look) try buf.appendSlice(gpa, ";look=1");
     if (p.fx_dur_ms) |fd| try appendFmt(buf, gpa, ";fx={d:.0}", .{fd});
     if (p.sw_trig) |sw| try appendFmt(buf, gpa, ";sw={d}", .{sw});
 }

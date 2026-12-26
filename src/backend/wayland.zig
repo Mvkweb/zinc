@@ -2123,7 +2123,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn indiumScreenRect(self: *const Self, l: *const indium_mod.Layer, px: i32, py: i32, cw: i32, ch: i32) IndiumRect {
             _ = self;
             const x: i32 = px + l.ax * cw + @as(i32, @intFromFloat(@round(l.motion.x.value)));
-            const y: i32 = py + l.ay * ch + @as(i32, @intFromFloat(@round(l.motion.y.value)));
+            const y: i32 = py + l.eff_ay * ch + l.eff_fy + @as(i32, @intFromFloat(@round(l.motion.y.value)));
             const clip_w: i32 = @min(@as(i32, l.pw), @max(0, @as(i32, @intFromFloat(@round(l.motion.clip_w.value)))));
             const clip_h: i32 = @min(@as(i32, l.ph), @max(0, @as(i32, @intFromFloat(@round(l.motion.clip_h.value)))));
             const op: u8 = @intFromFloat(std.math.clamp(@round(l.motion.opacity.value), 0.0, 255.0));
@@ -2469,6 +2469,16 @@ pub fn App(comptime cfg: config_mod.Config) type {
             const n = @min(layers.len, redraw.len);
 
             for (layers[0..n], 0..) |*l, idx| {
+                if (!l.visible) {
+                    if (l.last_drawn) {
+                        if (!full) {
+                            self.clearRectArea(l.last_x, l.last_y, l.last_w, l.last_h, W, H, bg_all, dmg);
+                            self.markRectRowsDirty(.{ .x = l.last_x, .y = l.last_y, .w = l.last_w, .h = l.last_h }, py, ch);
+                        }
+                        l.last_drawn = false;
+                    }
+                    continue;
+                }
                 const r = self.indiumScreenRect(l, px, py, cw, ch);
                 const pill_moving = l.motion.pill_y.moving or l.motion.pill_h.moving or l.motion.pill_op.moving;
                 const changed = full or l.bitmap_dirty or pill_moving or !l.motion.settled() or
@@ -2606,7 +2616,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             var best_z: i16 = std.math.minInt(i16);
             var best: ?IndiumHit = null;
             for (layers) |*l| {
-                if (l.exiting or l.capture == .none) continue;
+                if (l.exiting or !l.visible or l.capture == .none) continue;
                 const r = self.indiumScreenRect(l, offsets.x, offsets.y, self.cell_w, self.cell_h);
                 if (r.op == 0 or r.cw <= 0 or r.ch <= 0) continue;
                 if (bx >= r.x and bx < r.x + r.cw and by >= r.y and by < r.y + r.ch) {
@@ -2648,7 +2658,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn indiumOrMenuActive(self: *const Self) bool {
-            return cfg.indium and (self.ctx.indium.layers.items.len > 0 or self.menu.open);
+            return cfg.indium and (self.ctx.indium.anyPrewarm() or self.menu.open);
         }
 
         fn menuCpuActive(self: *const Self) bool {
@@ -4602,7 +4612,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Every tab shares the window; each reflows with its own alt
             // padding. resizeAllTabs skips tabs whose cell count is unchanged.
             self.resizeAllTabs();
-            if (cfg.indium and self.ctx.indium.layers.items.len > 0) {
+            if (cfg.indium and self.ctx.indium.anyOverlay()) {
                 var rbuf: [96]u8 = undefined;
                 self.queuePtyOut(indium_mod.formatEventResize(&rbuf, self.width, self.height, self.cell_w, self.cell_h));
             }
@@ -4922,6 +4932,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     self.ctx.indium.query_pending = false;
                     var qbuf: [128]u8 = undefined;
                     self.queuePtyOut(indium_mod.formatQueryReply(&qbuf, self.cell_w, self.cell_h, self.width, self.height, cfg.indium_max_layers));
+                }
+                const ipx: i32 = @intCast(self.currentPadX());
+                const ipy: i32 = @intCast(self.chromeHeight() + self.currentPadY());
+                const ieff: usize = self.flow.viewEff(self.ctx.grid.sb_len);
+                const ify: i32 = self.flow.scrollShiftPx(self.cell_h);
+                self.ctx.indium.updateVisibility(ipy, self.cell_h, ify, self.height, self.ctx.grid.sb_len, ieff, self.ctx.alt_active);
+                if (self.ctx.indium.anyLookAtCursor()) {
+                    self.ctx.indium.updateLookAt(ipx, ipy, self.cell_w, self.cell_h, self.ptrPxX(self.ptr_sx), self.ptrPxY(self.ptr_sy), self.ptr_inside);
                 }
                 self.ctx.indium.step(flow_now);
                 for (self.ctx.indium.finished_exits.items) |eid| {
@@ -7755,6 +7773,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.markActivity();
             self.ptr_sx = sx;
             self.ptr_sy = sy;
+
+            if (cfg.indium and self.ctx.indium.anyLookAtCursor()) {
+                self.needs_render = true;
+            }
 
             if (self.updateConfirmHover(sx, sy)) return;
 
