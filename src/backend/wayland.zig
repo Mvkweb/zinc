@@ -2026,6 +2026,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.blitCellGlyphTo(self.pool_pixels, W, H, g, @intCast(x), @intCast(y), fg, dmg);
         }
 
+        fn blitGridGlyph(self: *Self, cp: u21, g: atlas_mod.Baked, x: u32, y: u32, fg: u32, W: u32, H: u32, dmg: *software.Damage) void {
+            const glyph = if (cp >= 0x2500 and cp <= 0x257F)
+                g.clipRows(self.ascent, self.cell_h) orelse return
+            else
+                g;
+            self.blitCellGlyph(glyph, x, y, fg, W, H, dmg);
+        }
+
         fn blitCellGlyphTo(
             self: *Self,
             dst_pixels: []u32,
@@ -4288,7 +4296,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                             // procedural fallback: borders always draw.
                                             _ = box_drawing.draw(self.pool_pixels, W, H, x, y, cw, ch, cp, base_fg, &dmg);
                                         } else {
-                                            self.blitCellGlyph(g, x, y, base_fg, W, H, &dmg);
+                                            self.blitGridGlyph(cp, g, x, y, base_fg, W, H, &dmg);
                                         }
                                     } else if (box_drawing.isBoxDrawingOrBlock(cp)) {
                                         _ = box_drawing.draw(self.pool_pixels, W, H, x, y, cw, ch, cp, base_fg, &dmg);
@@ -4451,7 +4459,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                                             if ((g.w == 0 or g.h == 0) and box_drawing.isBoxDrawingOrBlock(cp)) {
                                                 _ = box_drawing.draw(self.pool_pixels, W, H, cx, cy, cw, ch, cp, ctfg, &dmg);
                                             } else {
-                                                self.blitCellGlyph(g, cx, cy, ctfg, W, H, &dmg);
+                                                self.blitGridGlyph(cp, g, cx, cy, ctfg, W, H, &dmg);
                                             }
                                         } else if (box_drawing.isBoxDrawingOrBlock(cp)) {
                                             _ = box_drawing.draw(self.pool_pixels, W, H, cx, cy, cw, ch, cp, ctfg, &dmg);
