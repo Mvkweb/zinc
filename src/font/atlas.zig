@@ -37,11 +37,11 @@ pub const Baked = struct {
         const end = @min(cell_h, top + @as(i32, self.h));
         if (first >= end) return null;
 
-        const skipped: u16 = @intCast(first - top);
+        const skipped: u16 = @intCast(@as(u32, @intCast(first - top)));
         var clipped = self;
         if (self.color) clipped.cy += skipped else clipped.y += skipped;
         clipped.yoff = @intCast(ascent - first);
-        clipped.h = @intCast(end - first);
+        clipped.h = @intCast(@as(u32, @intCast(end - first)));
         return clipped;
     }
 };
