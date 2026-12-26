@@ -40,7 +40,7 @@ Normally `zinc` only uses CPU shared memory with no OpenGL driver loaded. When a
 # require a new window.
 # When new settings ship, Zinc writes an updated reference file to
 # config.new next to this file without changing your config.
-config-version = 10
+config-version = 13
 
 # Shell
 # Command or binary to run, such as "fish" or "/bin/zsh".
