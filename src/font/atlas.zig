@@ -30,6 +30,20 @@ pub const Baked = struct {
     color: bool = false,
     cx: u16 = 0,
     cy: u16 = 0,
+
+    pub fn clipRows(self: Baked, ascent: i32, cell_h: i32) ?Baked {
+        const top = ascent - @as(i32, self.yoff);
+        const first = @max(0, top);
+        const end = @min(cell_h, top + @as(i32, self.h));
+        if (first >= end) return null;
+
+        const skipped: u16 = @intCast(first - top);
+        var clipped = self;
+        if (self.color) clipped.cy += skipped else clipped.y += skipped;
+        clipped.yoff = @intCast(ascent - first);
+        clipped.h = @intCast(end - first);
+        return clipped;
+    }
 };
 
 pub const Atlas = struct {
@@ -135,6 +149,28 @@ pub const ColorAtlas = struct {
         self.row_h = 0;
     }
 };
+
+test "baked glyph row clipping" {
+    var glyph: Baked = .{
+        .x = 2,
+        .y = 40,
+        .w = 3,
+        .h = 24,
+        .xoff = 1,
+        .yoff = 17,
+        .advance = 8,
+        .font_slot = 0,
+    };
+    const clipped = glyph.clipRows(15, 20).?;
+    try std.testing.expectEqual(@as(u16, 42), clipped.y);
+    try std.testing.expectEqual(@as(u8, 20), clipped.h);
+    try std.testing.expectEqual(@as(i8, 15), clipped.yoff);
+    try std.testing.expectEqual(glyph.w, clipped.w);
+    try std.testing.expectEqual(clipped, clipped.clipRows(15, 20).?);
+
+    glyph.yoff = -5;
+    try std.testing.expect(glyph.clipRows(15, 20) == null);
+}
 
 test "atlas packs rows" {
     var a = try Atlas.init(std.testing.allocator, 16);
