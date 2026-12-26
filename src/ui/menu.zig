@@ -24,6 +24,11 @@ const atlas_mod = @import("../font/atlas.zig");
 const utf8_mod = @import("../util/utf8.zig");
 const gl_mod = @import("../render/gl.zig");
 const software = @import("../render/software.zig");
+const loader_mod = @import("../config/loader.zig");
+const build_options = @import("build_options");
+
+const about_version = "Zinc " ++ build_options.version;
+const about_config = std.fmt.comptimePrint("config v{d}", .{loader_mod.CURRENT_CONFIG_VERSION});
 
 pub const Tab = enum(u2) {
     settings = 0,
@@ -3903,10 +3908,10 @@ pub const Menu = struct {
             .flags = .{ 10, 3.0, 0.95, ga },
             .uv = .{ 0, 0, 0, 0 },
         });
-        try appendTextGpu(gpa, instances, glyphs, card_vis, "Zinc 0.2.1", ban.x + 18, ban.y + 72 + y_off_i, th.hero_word, .bold, atlas_size, ga);
+        try appendTextGpu(gpa, instances, glyphs, card_vis, about_version, ban.x + 18, ban.y + 72 + y_off_i, th.hero_word, .bold, atlas_size, ga);
         try appendTextGpu(gpa, instances, glyphs, card_vis, "Wayland terminal · Linux", ban.x + 18, ban.y + 96 + y_off_i, th.tab_fg, .regular, atlas_size, ga);
 
-        const cfg_lbl = "config v10";
+        const cfg_lbl = about_config;
         const cfg_lw = textWidthPx(cfg_lbl, glyphs.cell_w);
         const cfg_bw = cfg_lw + 18;
         const ver_badge = Box{ .x = ban.x + ban.w - cfg_bw - 18, .y = ban.y + 84 + y_off_i, .w = cfg_bw, .h = 24 };
@@ -4716,7 +4721,7 @@ pub const Menu = struct {
             const ban_bg = Theme.mixRgb(0x050507, th.card_bg, 96);
             software.fillRoundedRectPremult(buf, W, H, ban.x, ban.y, ban.w, ban.h, 13, ban_bg, 220, 0, 0, false, null);
             software.fillAuroraRectPremult(buf, W, H, ban.x, ban.y, ban.w, 82, 13, th.accent, th.accent_hi, 2, self.anim_time_s, 0.9);
-            blitTextCpu(buf, W, H, atlas, glyphs, "Zinc 0.2.1", ban.x + 18, ban.y + 72, th.hero_word, .bold);
+            blitTextCpu(buf, W, H, atlas, glyphs, about_version, ban.x + 18, ban.y + 72, th.hero_word, .bold);
             blitTextCpu(buf, W, H, atlas, glyphs, "Wayland terminal · Linux", ban.x + 18, ban.y + 96, th.tab_fg, .regular);
 
             const ix = ab.open_card.x;
