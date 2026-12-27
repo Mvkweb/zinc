@@ -3,6 +3,7 @@
 //! Hot loop: parse(pty bytes) -> tick() -> render(px_buf, &damage).
 
 const std = @import("std");
+const build_options = @import("build_options");
 const config_mod = @import("config.zig");
 const grid_mod = @import("term/grid.zig");
 const cell_mod = @import("term/cell.zig");
@@ -1210,6 +1211,10 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 'q' => { // DECSCUSR: 0 restores default; 1/2 block,
                     // 3/4 underline, 5/6 bar (odd = blink, even = steady).
                     // Priv-marked queries (?q) are not cursor-style requests.
+                    if (marker == '>' and params.len == 1 and params[0] == 0) {
+                        self.emit("\x1bP>|Zinc " ++ build_options.version ++ "\x1b\\");
+                        return;
+                    }
                     if (priv) return;
                     switch (n(params, 0, 0)) {
                         0 => {
@@ -2753,6 +2758,31 @@ test "answerQueries replies DA + CPR + XTGETTCAP" {
     sink.len = 0;
     ctx.answerQueries("\x1b[6n");
     try std.testing.expectEqualStrings("\x1b[5;10R", sink.buf[0..sink.len]);
+}
+
+test "XTVERSION replies with the build version" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    const Sink = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        fn cb(user: ?*anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            const n = @min(data.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], data[0..n]);
+            self.len += n;
+        }
+    };
+    var sink = Sink{};
+    ctx.onWrite(Sink.cb, &sink);
+    const reply = "\x1bP>|Zinc " ++ build_options.version ++ "\x1b\\";
+
+    ctx.parse("\x1b[5 q\x1b[>1q\x1b[>");
+    try std.testing.expectEqual(@as(usize, 0), sink.len);
+    ctx.parse("q\x1b[>0q");
+    try std.testing.expectEqualStrings(reply ++ reply, sink.buf[0..sink.len]);
+    try std.testing.expectEqual(@as(?config_mod.CursorStyle, .bar), ctx.decscusr_style);
+    try std.testing.expectEqual(@as(?bool, true), ctx.decscusr_blink);
 }
 
 test "kitty transmit RGBA end-to-end" {

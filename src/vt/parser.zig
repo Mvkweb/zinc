@@ -39,11 +39,10 @@ pub const Parser = struct {
     param_count: u8 = 0,
     priv: bool = false,
     /// Set by '<', '=', '>' markers: a non-DEC sequence (modifyOtherKeys,
-    /// tertiary DA, SGR mouse, ...) — consumed silently, never dispatched.
+    /// tertiary DA, SGR mouse, ...) — dispatch only supported extensions.
     /// '?' alone keeps DEC semantics (DECSET/RM, kitty-kb queries).
     csi_alt: bool = false,
-    /// '<', '=', '>' marker that opened the CSI. Kitty keyboard
-    /// enable/push/pop end in 'u' and must reach the context.
+    /// '<', '=', '>' marker that opened the CSI.
     marker: u8 = 0,
     /// Parallel to params: true when the entry followed a ':' (sub-param).
     sub: [16]bool = @splat(false),
@@ -142,7 +141,6 @@ pub const Parser = struct {
                         return null;
                     },
                     '<', '=', '>' => {
-                        // Non-DEC markers: dispatch kitty CSI ... u only.
                         self.priv = true;
                         self.csi_alt = true;
                         self.marker = b;
@@ -151,7 +149,8 @@ pub const Parser = struct {
                     0x20...0x2F => return null, // intermediates: consume
                     0x40...0x7E => {
                         self.state = .ground;
-                        if (self.csi_alt and (self.marker == 0 or b != 'u')) return null;
+                        const alt_dispatch = b == 'u' or (self.marker == '>' and b == 'q');
+                        if (self.csi_alt and (self.marker == 0 or !alt_dispatch)) return null;
                         const count: u8 = self.param_count + 1;
                         const act = Action{ .csi_dispatch = .{
                             .final = b,
