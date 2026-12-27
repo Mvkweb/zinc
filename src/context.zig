@@ -2553,14 +2553,20 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             // reflow track the settled last-column cell instead.
             self.pending_wrap = false;
 
-            const was_in_prompt = self.in_prompt and !self.alt_active;
-            const old_crow = self.cursor_row;
-            const prompt_span: u16 = if (was_in_prompt) blk: {
-                if (self.prompt_start_row) |psr| {
-                    break :blk old_crow -| psr;
+            // Shells redraw an active OSC 133 prompt relative to its old
+            // physical height. Clear it before reflow so a full-width header
+            // can't wrap into extra rows or spill into scrollback.
+            const redraw_prompt = self.in_prompt and !self.alt_active;
+            const prompt_span = self.cursor_row -| (self.prompt_start_row orelse self.cursor_row);
+            if (redraw_prompt) {
+                var r = self.cursor_row - prompt_span;
+                while (r <= self.cursor_row) : (r += 1) {
+                    @memset(self.grid.rowSlice(r), .{});
                 }
-                break :blk 0;
-            } else 0;
+                // Reflow preserves blanks through the cursor, even on an
+                // empty row. Keep that row within the new width too.
+                self.cursor_col = @min(self.cursor_col, cols -| 1);
+            }
 
             self.grid.resizeWithReflow(
                 cols,
@@ -2577,28 +2583,9 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.cursor_col = @min(self.cursor_col, cols -| 1);
             self.cursor_row = @min(self.cursor_row, rows -| 1);
 
-            if (was_in_prompt) {
-                // Ghostty parity (Screen.zig clearPromptForRedraw):
-                // If cursor was sitting at an active prompt (OSC 133), clear the
-                // prompt rows to default blank cells so stale right-aligned prompt
-                // text doesn't linger or wrap into orphan fragments before
-                // the shell repaints on SIGWINCH.
-                // Do NOT erase or scroll rows — rows remain intact.
-                const new_crow = self.cursor_row;
-                const start_r = new_crow -| prompt_span;
-                var r = start_r;
-                while (r <= new_crow and r < self.grid.rows) : (r += 1) {
-                    const rslice = self.grid.rowSlice(r);
-                    @memset(rslice, .{ .bg = cell_mod.COLOR_DEFAULT });
-                }
-                self.prompt_start_row = start_r;
-                self.prompt_input_row = null;
-                self.prompt_input_col = null;
-                self.grid.markRowsDirty(start_r, new_crow);
-            } else {
-                self.prompt_input_row = null;
-                self.prompt_input_col = null;
-            }
+            if (redraw_prompt) self.prompt_start_row = self.cursor_row -| prompt_span;
+            self.prompt_input_row = null;
+            self.prompt_input_col = null;
         }
 
         /// True when any visible row below `cursor_row` holds non-blank cells
@@ -4318,6 +4305,45 @@ test "resize clears active prompt rows when in_prompt" {
 
     // Active prompt row should be cleared to blank default cells
     try std.testing.expect(ctx.grid.at(0, ctx.cursor_row).rune == 0 or ctx.grid.at(0, ctx.cursor_row).rune == ' ');
+}
+
+test "resize keeps a full-width multiline prompt out of scrollback on redraw" {
+    var ctx = try Context(.{ .cols = 20, .rows = 3, .scrollback_cap = 8 }).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const wide = "\x1b]133;A\x07project        12:34\r\n> \x1b]133;B\x07";
+    const narrow = "\x1b]133;A\x07proj  12\r\n> \x1b]133;B\x07";
+    const redraw = "\r\x1b[A\x1b[K";
+    ctx.parse("old\r\noutput\r\n" ++ wide);
+
+    for (0..3) |_| {
+        ctx.resize(8, 3);
+        // The shell moves up one row to redraw, regardless of the new width.
+        try std.testing.expectEqual(@as(usize, 1), ctx.grid.sb_len);
+        try std.testing.expectEqual(@as(u32, 'o'), ctx.grid.getScrollbackRow(0)[0].rune);
+        try std.testing.expectEqual(@as(u32, 'u'), ctx.grid.at(1, 0).rune);
+        try std.testing.expectEqual(@as(?u16, 1), ctx.prompt_start_row);
+        ctx.parse(redraw ++ narrow);
+        ctx.resize(20, 3);
+        ctx.parse(redraw ++ wide);
+        try std.testing.expectEqual(@as(usize, 1), ctx.grid.sb_len);
+        try std.testing.expectEqual(@as(u32, 'p'), ctx.grid.at(0, 1).rune);
+        try std.testing.expectEqual(@as(u32, '>'), ctx.grid.at(0, 2).rune);
+    }
+}
+
+test "resize does not wrap the old prompt cursor or erase output below it" {
+    var ctx = try Context(.{ .cols = 20, .rows = 5 }).init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.parse("done\r\n\x1b]133;A\x07> \x1b]133;B\x07some input");
+    ctx.parse("\x1b[s\r\nbelow\x1b[u");
+
+    ctx.resize(6, 5);
+    try std.testing.expectEqual(@as(u16, 1), ctx.cursor_row);
+    try std.testing.expect(ctx.cursor_col < ctx.grid.cols);
+    try std.testing.expectEqual(@as(u32, 'd'), ctx.grid.at(0, 0).rune);
+    try std.testing.expectEqual(@as(u32, 'b'), ctx.grid.at(0, 2).rune);
+    try std.testing.expect(!ctx.grid.at(5, 1).wrapped);
 }
 
 test "canOpenMenuOnBareEscape yields to pagers, commands, and typed input" {
