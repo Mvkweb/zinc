@@ -53,6 +53,19 @@ pub fn splitPayload(buf: []const u8) ?struct { code: u32, payload: []const u8 } 
     return .{ .code = code, .payload = buf[semi + 1 ..] };
 }
 
+pub fn decodeClipboardWrite(gpa: std.mem.Allocator, payload: []const u8) ![]u8 {
+    const sep = std.mem.indexOfScalar(u8, payload, ';') orelse return error.InvalidClipboard;
+    const target = payload[0..sep];
+    if (target.len != 0 and !std.mem.eql(u8, target, "c")) return error.InvalidClipboard;
+    const encoded = payload[sep + 1 ..];
+    const decoder = std.base64.standard.Decoder;
+    const text = try gpa.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    errdefer gpa.free(text);
+    try decoder.decode(text, encoded);
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidClipboard;
+    return text;
+}
+
 /// Parse color specification: "rgb:rr/gg/bb", "rgb:rrrr/gggg/bbbb", "#rrggbb", "#rgb".
 pub fn parseColorSpec(spec: []const u8) ?u32 {
     if (std.mem.startsWith(u8, spec, "rgb:")) {

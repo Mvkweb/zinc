@@ -25,6 +25,8 @@ const linux = std.os.linux;
 
 pub const WriteCb = *const fn (user_data: ?*anyopaque, data: []const u8) void;
 pub const CwdCb = *const fn (user_data: ?*anyopaque, path: []const u8) void;
+/// Receives clipboard text allocated with the context's allocator and takes ownership.
+pub const ClipboardWriteCb = *const fn (user_data: ?*anyopaque, text: []u8) void;
 
 /// Monotonic milliseconds (raw Linux clock; no Io needed).
 pub fn nowMs() i64 {
@@ -102,6 +104,8 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         scratch_backing: []u8,
         write_cb: ?WriteCb = null,
         write_user: ?*anyopaque = null,
+        clipboard_write_cb: ?ClipboardWriteCb = null,
+        clipboard_write_user: ?*anyopaque = null,
         /// Live colors: what rendering reads. Apps change them with
         /// OSC 4/10/11/12; everything else goes through `base`.
         palette: [256]u32 = @splat(0),
@@ -237,6 +241,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         pub fn onCwdChange(self: *Self, cb: CwdCb, user: ?*anyopaque) void {
             self.cwd_cb = cb;
             self.cwd_cb_user = user;
+        }
+
+        pub fn onClipboardWrite(self: *Self, cb: ClipboardWriteCb, user: ?*anyopaque) void {
+            self.clipboard_write_cb = cb;
+            self.clipboard_write_user = user;
         }
 
         fn emit(self: *Self, data: []const u8) void {
@@ -1463,6 +1472,12 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                             self.grid.markAllDirty();
                         }
                     }
+                },
+                .clipboard => {
+                    if (!cfg.clipboard_osc52 or !self.focused or self.osc_buf.items.len >= cfg.osc_max_cap) return;
+                    const cb = self.clipboard_write_cb orelse return;
+                    const text = osc_mod.decodeClipboardWrite(self.gpa, parts.payload) catch return;
+                    cb(self.clipboard_write_user, text);
                 },
                 .palette_reset => {
                     // OSC 104 [; idx]* — no indices resets the whole palette.
@@ -2745,6 +2760,36 @@ test "answerQueries replies DA + CPR + XTGETTCAP" {
     sink.len = 0;
     ctx.answerQueries("\x1b[6n");
     try std.testing.expectEqualStrings("\x1b[5;10R", sink.buf[0..sink.len]);
+}
+
+test "OSC 52 writes clipboard text from a focused terminal" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    const Sink = struct {
+        buf: [16]u8 = undefined,
+        len: usize = 0,
+        calls: usize = 0,
+        fn cb(user: ?*anyopaque, data: []u8) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            defer std.testing.allocator.free(data);
+            self.len = @min(data.len, self.buf.len);
+            @memcpy(self.buf[0..self.len], data[0..self.len]);
+            self.calls += 1;
+        }
+    };
+    var sink = Sink{};
+    ctx.onClipboardWrite(Sink.cb, &sink);
+    ctx.parse("\x1b]52;c;aGk=\x07");
+    try std.testing.expectEqual(@as(usize, 0), sink.calls);
+
+    ctx.setFocus(true);
+    ctx.parse("\x1b]52;c;?\x07\x1b]52;p;aGk=\x07\x1b]52;c;***=\x07\x1b]52;c;/w==\x07");
+    try std.testing.expectEqual(@as(usize, 0), sink.calls);
+    ctx.parse("\x1b]52;c;aGk=\x07");
+    try std.testing.expectEqualStrings("hi", sink.buf[0..sink.len]);
+    ctx.parse("\x1b]52;;Y2Fmw6k=\x1b\\");
+    try std.testing.expectEqualStrings("café", sink.buf[0..sink.len]);
+    try std.testing.expectEqual(@as(usize, 2), sink.calls);
 }
 
 test "XTVERSION replies with the build version" {
