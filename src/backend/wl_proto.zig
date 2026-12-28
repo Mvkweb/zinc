@@ -185,6 +185,7 @@ pub const wm_base = struct {
 pub const xdg_surface = struct {
     pub const version: c_int = 7;
     pub const GET_TOPLEVEL: u32 = 1;
+    pub const SET_WINDOW_GEOMETRY: u32 = 3;
     pub const ACK_CONFIGURE: u32 = 4;
 
     var types_get_toplevel = [_]?*const c.wl_interface{null};
@@ -897,6 +898,7 @@ test "xdg tables sane + linked" {
     // Opcode sanity (must match proto/xdg-shell.xml order).
     try std.testing.expectEqual(@as(u32, 2), wm_base.GET_XDG_SURFACE);
     try std.testing.expectEqual(@as(u32, 1), xdg_surface.GET_TOPLEVEL);
+    try std.testing.expectEqual(@as(u32, 3), xdg_surface.SET_WINDOW_GEOMETRY);
     try std.testing.expectEqual(@as(u32, 4), xdg_surface.ACK_CONFIGURE);
     try std.testing.expectEqual(@as(u32, 4), xdg_toplevel.SHOW_WINDOW_MENU);
     try std.testing.expectEqual(@as(u32, 5), xdg_toplevel.MOVE);
