@@ -1591,6 +1591,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             publishCwd(self.startup_cwd orelse self.curCwd());
             // Shell query replies (DA/DSR/...) go straight back to the PTY.
             self.ctx.onWrite(ptyWrite, @ptrFromInt(@as(usize, @intCast(child.fd))));
+            self.ctx.onClipboardWrite(ptyClipboardWrite, self);
 
             // Key-repeat timer (soft-fail: no repeat, but a working terminal).
             const tfd = linux.timerfd_create(.MONOTONIC, .{ .CLOEXEC = true, .NONBLOCK = true });
@@ -2989,6 +2990,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             s.pty_pid = child.pid;
             s.pty_fd = child.fd;
             s.ctx.onWrite(ptyWrite, @ptrFromInt(@as(usize, @intCast(child.fd))));
+            s.ctx.onClipboardWrite(ptyClipboardWrite, self);
             const idx = self.tabs.add(self.gpa, s) catch {
                 s.deinit(self.gpa);
                 return;
@@ -5482,6 +5484,15 @@ pub fn App(comptime cfg: config_mod.Config) type {
             pty_mod.writeAll(fd, data);
         }
 
+        fn ptyClipboardWrite(user: ?*anyopaque, text: []u8) void {
+            const self: *Self = @ptrCast(@alignCast(user));
+            if (self.last_serial == 0) {
+                self.gpa.free(text);
+                return;
+            }
+            self.setClipboardText(text);
+        }
+
         // -- IME (text-input-v3) -------------------------------------------------
         // fcitx5/ibus composition: preedit renders inline (never touches the
         // grid), commits go verbatim to the shell. Foot-measured behavior:
@@ -6936,7 +6947,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (!self.sel.active) return;
             if (!self.selection_single_cell and self.sel.isSingleCell()) return;
             const text = (self.sel.extract(self.gpa, &self.ctx.grid) catch return) orelse return;
-            errdefer self.gpa.free(text);
+            self.setClipboardText(text);
+        }
+
+        fn setClipboardText(self: *Self, text: []u8) void {
             if (self.data_device == null or self.ddm == null) {
                 self.gpa.free(text);
                 return;
