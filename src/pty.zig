@@ -199,6 +199,35 @@ fn spawnPty(
     return .{ .pid = @intCast(pid_rc), .fd = master };
 }
 
+/// Restore default signal dispositions and unblock all signals before
+/// execing the shell so child processes (e.g. ncurses/C apps calling
+/// system()/pclose()/waitpid()) never inherit SIG_IGN or a blocked mask
+/// from a compositor or launcher.
+pub fn resetChildSignals() void {
+    const empty = linux.sigemptyset();
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &empty, null);
+    const dfl = linux.Sigaction{
+        .handler = .{ .handler = linux.SIG.DFL },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    const sigs = [_]linux.SIG{
+        .HUP,
+        .INT,
+        .QUIT,
+        .PIPE,
+        .ALRM,
+        .TERM,
+        .CHLD,
+        .TSTP,
+        .TTIN,
+        .TTOU,
+    };
+    for (sigs) |sig| {
+        _ = linux.sigaction(sig, &dfl, null);
+    }
+}
+
 fn childMain(
     master: i32,
     slave_path: [*:0]u8,
@@ -213,6 +242,7 @@ fn childMain(
     command_argv: ?[*:null]const ?[*:0]const u8,
 ) noreturn {
     if (linux.errno(linux.setsid()) != .SUCCESS) linux.exit(1);
+    resetChildSignals();
     const slave_rc = linux.open(slave_path, .{ .ACCMODE = .RDWR }, 0);
     if (linux.errno(slave_rc) != .SUCCESS) linux.exit(1);
     const slave: i32 = @intCast(slave_rc);
@@ -380,4 +410,35 @@ test "Passwd layout and shell resolution" {
     const sys_sh_empty = resolveShell(&buf, "");
     try std.testing.expect(std.mem.span(sys_sh_empty).len > 0);
     try std.testing.expectEqualStrings(std.mem.span(sys_sh), std.mem.span(sys_sh_empty));
+}
+
+test "resetChildSignals restores SIGCHLD and SIGPIPE to SIG_DFL" {
+    var old_chld: linux.Sigaction = undefined;
+    var old_pipe: linux.Sigaction = undefined;
+    var old_mask: linux.sigset_t = undefined;
+    _ = linux.sigaction(.CHLD, null, &old_chld);
+    _ = linux.sigaction(.PIPE, null, &old_pipe);
+    _ = linux.sigprocmask(linux.SIG.SETMASK, null, &old_mask);
+    defer {
+        _ = linux.sigaction(.CHLD, &old_chld, null);
+        _ = linux.sigaction(.PIPE, &old_pipe, null);
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+    }
+
+    const ign = linux.Sigaction{
+        .handler = .{ .handler = linux.SIG.IGN },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(.CHLD, &ign, null);
+    _ = linux.sigaction(.PIPE, &ign, null);
+
+    resetChildSignals();
+
+    var cur_chld: linux.Sigaction = undefined;
+    var cur_pipe: linux.Sigaction = undefined;
+    _ = linux.sigaction(.CHLD, null, &cur_chld);
+    _ = linux.sigaction(.PIPE, null, &cur_pipe);
+    try std.testing.expectEqual(linux.SIG.DFL, cur_chld.handler.handler);
+    try std.testing.expectEqual(linux.SIG.DFL, cur_pipe.handler.handler);
 }

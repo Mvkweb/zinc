@@ -953,6 +953,19 @@ pub fn App(comptime cfg: config_mod.Config) type {
         // Allow for a 100 ms resize debounce plus time to repaint the viewport.
         const alt_padding_delay_ms = 250;
 
+        /// How long an app that just opened the alternate screen keeps the
+        /// shell's grid size before its padding (and so its size) changes.
+        const alt_startup_delay_ms = 150;
+
+        /// ncurses installs its SIGWINCH handler without SA_RESTART, so a
+        /// resize right after smcup fails the reads an app does while starting
+        /// (shellbeats: `popen("which mpv")` -> EINTR -> "mpv not found").
+        fn holdPaddingForStartup(self: *const Self, s: *Surface, now_ms: i64) void {
+            if (!s.ctx.alt_active) return;
+            if (self.pad_x == self.alt_pad_x and self.pad_y == self.alt_pad_y) return;
+            s.normal_padding_until_ms = @max(s.normal_padding_until_ms, now_ms + alt_startup_delay_ms);
+        }
+
         fn resizeTab(self: *Self, s: *Surface, now_ms: i64) void {
             if (now_ms >= s.normal_padding_until_ms) s.normal_padding_until_ms = 0;
             const d = self.gridDimsFor(s);
@@ -4638,7 +4651,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             // Find matches reference the other screen's rows; close out.
             if (cfg.find and self.find_active) self.closeFind();
             if (cfg.copy_mode and self.copy_active) self.exitCopyMode();
-            self.resizeTab(self.activeSurface(), context_mod.nowMs());
+            const s = self.activeSurface();
+            const now = context_mod.nowMs();
+            self.holdPaddingForStartup(s, now);
+            self.resizeTab(s, now);
             self.needs_render = true;
         }
 
@@ -9135,6 +9151,50 @@ test "shm buffer resize" {
     try b.resize(std.testing.allocator, 16, 16);
     defer b.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 256), b.pixels.len);
+}
+
+test "opening the alternate screen does not resize the app while it starts" {
+    const gpa = std.testing.allocator;
+    const s = try surface_mod.Surface(config_mod.full).init(gpa);
+    defer s.deinit(gpa);
+    var app = App(config_mod.full){
+        .gpa = gpa,
+        .io = std.testing.io,
+        .ctx = &s.ctx,
+        .ft_face = undefined,
+        .atlas = undefined,
+        .glyphs = .init(gpa),
+        .width = 1000,
+        .height = 700,
+        .cell_w = 10,
+        .cell_h = 20,
+        .ascent = 15,
+    };
+    _ = try app.tabs.add(gpa, s);
+    defer app.tabs.deinit(gpa);
+
+    app.resizeTab(s, 1000);
+    const cols = s.ctx.grid.cols;
+    const rows = s.ctx.grid.rows;
+
+    // No recent window resize: only the startup hold protects the app.
+    s.ctx.parse("\x1b[?1049h");
+    app.holdPaddingForStartup(s, 5000);
+    app.resizeTab(s, 5000);
+    try std.testing.expectEqual(cols, s.ctx.grid.cols);
+    try std.testing.expectEqual(rows, s.ctx.grid.rows);
+
+    const deadline = s.altPaddingDeadline();
+    try std.testing.expect(deadline > 5000);
+    app.resizeTab(s, deadline);
+    try std.testing.expectEqual(@as(u16, 100), s.ctx.grid.cols);
+    try std.testing.expectEqual(@as(u16, 35), s.ctx.grid.rows);
+
+    // Same padding on both screens: nothing to hold.
+    app.alt_pad_x = app.pad_x;
+    app.alt_pad_y = app.pad_y;
+    app.holdPaddingForStartup(s, 9000);
+    try std.testing.expectEqual(@as(i64, 0), s.altPaddingDeadline());
 }
 
 test "a temporary alternate screen after SIGWINCH keeps the primary grid size" {

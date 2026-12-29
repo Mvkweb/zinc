@@ -144,6 +144,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         /// DECCKM cursor application mode (DECSET 1): arrows/home/end
         /// report as SS3 (ESC O x) for ncurses apps.
         decckm: bool = false,
+        /// DEC Special Graphics (Line Drawing) charset state: G0/G1 slots
+        /// designated by `ESC ( 0` / `ESC ) 0` and switched via `SO` / `SI`.
+        g0_dec_line: bool = false,
+        g1_dec_line: bool = false,
+        gl_is_g1: bool = false,
         /// Kitty keyboard progressive-enhancement flags and push/pop stack
         /// (CSI > flags u, CSI < count u, CSI = flags [; mode] u).
         kitty_kb: u8 = 0,
@@ -1023,7 +1028,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 // slice, one memset, per-byte runes); seams (wrap, IRM,
                 // control bytes) stay on the per-char path.
                 if (self.parser.state == .ground) {
-                    if (b >= 0x20 and b <= 0x7E and !self.pending_wrap and !self.insert_mode and self.cursor_col < self.grid.cols) {
+                    if (b >= 0x20 and b <= 0x7E and !self.pending_wrap and !self.insert_mode and !self.decLineActive() and self.cursor_col < self.grid.cols) {
                         const max_run = @min(data.len - i, @as(usize, self.grid.cols) - self.cursor_col);
                         var n: usize = 1;
                         while (n < max_run and data[i + n] >= 0x20 and data[i + n] <= 0x7E) n += 1;
@@ -1047,9 +1052,51 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             }
         }
 
+        inline fn decLineActive(self: *const Self) bool {
+            return if (self.gl_is_g1) self.g1_dec_line else self.g0_dec_line;
+        }
+
+        fn mapDecSpecialGraphics(cp: u21) u21 {
+            const table = [_]u21{
+                0x25C6, // ` -> ◆
+                0x2592, // a -> ▒
+                0x2409, // b -> ␉
+                0x240C, // c -> ␌
+                0x240D, // d -> ␍
+                0x240A, // e -> ␊
+                0x00B0, // f -> °
+                0x00B1, // g -> ±
+                0x2424, // h -> ␤
+                0x240B, // i -> ␋
+                0x2518, // j -> ┘
+                0x2510, // k -> ┐
+                0x250C, // l -> ┌
+                0x2514, // m -> └
+                0x253C, // n -> ┼
+                0x23BA, // o -> ⎺
+                0x23BB, // p -> ⎻
+                0x2500, // q -> ─
+                0x23BC, // r -> ⎼
+                0x23BD, // s -> ⎽
+                0x251C, // t -> ├
+                0x2524, // u -> ┤
+                0x2534, // v -> ┴
+                0x252C, // w -> ┬
+                0x2502, // x -> │
+                0x2264, // y -> ≤
+                0x2265, // z -> ≥
+                0x03C0, // { -> π
+                0x2260, // | -> ≠
+                0x00A3, // } -> £
+                0x00B7, // ~ -> ·
+            };
+            if (cp >= 0x60 and cp <= 0x7E) return table[cp - 0x60];
+            return cp;
+        }
+
         fn apply(self: *Self, act: parser_mod.Action) void {
             switch (act) {
-                .print => |cp| self.putCodepoint(cp),
+                .print => |cp| self.putCodepoint(if (self.decLineActive()) mapDecSpecialGraphics(cp) else cp),
                 .lf => self.linefeed(),
                 .cr => {
                     self.cursor_col = 0;
@@ -1065,6 +1112,13 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                     if (self.cursor_col > 0) self.cursor_col -= 1;
                 },
                 .bel => {},
+                .so => self.gl_is_g1 = true,
+                .si => self.gl_is_g1 = false,
+                .charset => |cs| switch (cs.slot) {
+                    '(' => self.g0_dec_line = (cs.id == '0'),
+                    ')' => self.g1_dec_line = (cs.id == '0'),
+                    else => {},
+                },
                 .esc_dispatch => |e| self.applyEsc(e),
                 .csi_dispatch => |d| self.applyCsi(d.final, d.params[0..d.count], d.sub[0..d.count], d.priv, d.marker),
                 .osc_dispatch => {
@@ -2514,6 +2568,9 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.seen_semantic_prompt = false;
             self.cur_link = 0;
             self.decckm = false;
+            self.g0_dec_line = false;
+            self.g1_dec_line = false;
+            self.gl_is_g1 = false;
             self.kitty_kb = 0;
             self.kitty_kb_depth = 0;
             self.mouse_mode = .off;
@@ -2790,6 +2847,31 @@ test "OSC 52 writes clipboard text from a focused terminal" {
     ctx.parse("\x1b]52;;Y2Fmw6k=\x1b\\");
     try std.testing.expectEqualStrings("café", sink.buf[0..sink.len]);
     try std.testing.expectEqual(@as(usize, 2), sink.calls);
+}
+
+test "DEC special graphics charset translates line drawing and resets on RIS" {
+    var ctx = try Context(.{ .cols = 20, .rows = 4 }).init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // G0 DEC Special Graphics: q -> ─ (U+2500), l/k/m/j/x -> box corners/vertical.
+    ctx.parse("\x1b(0lqqk\x1b(Bq");
+    try std.testing.expectEqual(@as(u32, 0x250C), ctx.grid.at(0, 0).rune);
+    try std.testing.expectEqual(@as(u32, 0x2500), ctx.grid.at(1, 0).rune);
+    try std.testing.expectEqual(@as(u32, 0x2500), ctx.grid.at(2, 0).rune);
+    try std.testing.expectEqual(@as(u32, 0x2510), ctx.grid.at(3, 0).rune);
+    try std.testing.expectEqual(@as(u32, 'q'), ctx.grid.at(4, 0).rune);
+
+    // G1 DEC Special Graphics toggled via SO (0x0E) / SI (0x0F).
+    ctx.parse("\r\n\x1b)0\x0Emqjx\x0Fq");
+    try std.testing.expectEqual(@as(u32, 0x2514), ctx.grid.at(0, 1).rune);
+    try std.testing.expectEqual(@as(u32, 0x2500), ctx.grid.at(1, 1).rune);
+    try std.testing.expectEqual(@as(u32, 0x2518), ctx.grid.at(2, 1).rune);
+    try std.testing.expectEqual(@as(u32, 0x2502), ctx.grid.at(3, 1).rune);
+    try std.testing.expectEqual(@as(u32, 'q'), ctx.grid.at(4, 1).rune);
+
+    // RIS clears active DEC Special Graphics state.
+    ctx.parse("\x1b(0\x1bcq");
+    try std.testing.expectEqual(@as(u32, 'q'), ctx.grid.at(0, 0).rune);
 }
 
 test "XTVERSION replies with the build version" {

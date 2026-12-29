@@ -26,6 +26,9 @@ pub const Action = union(enum) {
     ht,
     bs,
     bel,
+    so,
+    si,
+    charset: struct { slot: u8, id: u8 },
     esc_dispatch: u8,
     csi_dispatch: struct { final: u8, params: [16]u16, count: u8, priv: bool, marker: u8, sub: [16]bool },
     osc_dispatch: void,
@@ -44,6 +47,7 @@ pub const Parser = struct {
     csi_alt: bool = false,
     /// '<', '=', '>' marker that opened the CSI.
     marker: u8 = 0,
+    charset_slot: u8 = 0,
     /// Parallel to params: true when the entry followed a ':' (sub-param).
     sub: [16]bool = @splat(false),
     osc_len: usize = 0,
@@ -75,6 +79,8 @@ pub const Parser = struct {
                     '\t' => Action.ht,
                     0x08, 0x7F => Action.bs,
                     0x07 => Action.bel,
+                    0x0E => Action.so,
+                    0x0F => Action.si,
                     0x20...0x7E => Action{ .print = b },
                     else => null, // multibyte handled by outer utf8 loop
                 };
@@ -104,6 +110,7 @@ pub const Parser = struct {
                         return null;
                     },
                     '(', ')', '#', '%' => {
+                        self.charset_slot = b;
                         self.state = .charset;
                         return null;
                     },
@@ -210,7 +217,7 @@ pub const Parser = struct {
             },
             .charset => {
                 self.state = .ground;
-                return null;
+                return Action{ .charset = .{ .slot = self.charset_slot, .id = b } };
             },
         }
     }
