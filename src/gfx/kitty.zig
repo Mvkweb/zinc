@@ -3,6 +3,8 @@
 //! Pixel decode (PNG/RGB/RGBA) lands in image_pool via caller-provided RGBA.
 
 const std = @import("std");
+const linux = std.os.linux;
+const png_mod = @import("../util/png.zig");
 const base64 = @import("../util/base64.zig");
 const inflate_mod = @import("../util/inflate.zig");
 
@@ -57,7 +59,9 @@ pub const Control = struct {
     image_id: u32 = 0, // i (0 = auto-assign)
     quiet: u8 = 0, // q: 0 respond, 1 suppress OK, 2 suppress all
     more: bool = false, // m=1 chunked (M2 reassembly; M1 rejects)
-    medium: u8 = 'd', // t (M1: direct only)
+    medium: u8 = 'd',
+    data_size: ?u32 = null,
+    data_offset: u32 = 0,
     compressed: bool = false, // o present (M3 inflate)
     del: u8 = 0, // d target for a=d (0 = bare: all visible)
     has_action: bool = false, // 'a' key seen (continuation chunks lack it)
@@ -89,6 +93,7 @@ fn parseU32(s: []const u8) ?u32 {
 /// Parse `a=T,f=32,...` (no leading 'G', no payload). Never fails outright.
 pub fn parseControl(ctrl: []const u8) Control {
     var c = Control{};
+    var bad_compression = false;
     var it = std.mem.splitScalar(u8, ctrl, ',');
     while (it.next()) |tok| {
         if (tok.len < 3 or tok[1] != '=') {
@@ -150,7 +155,17 @@ pub fn parseControl(ctrl: []const u8) Control {
                     if (c.parse_err == null) c.parse_err = "bad medium";
                 } else c.medium = val[0];
             },
-            'o' => c.compressed = true,
+            'S', 'O' => {
+                const n = parseU32(val) orelse {
+                    if (c.parse_err == null) c.parse_err = "bad data range";
+                    continue;
+                };
+                if (key == 'S') c.data_size = n else c.data_offset = n;
+            },
+            'o' => {
+                c.compressed = true;
+                if (!std.mem.eql(u8, val, "z")) bad_compression = true;
+            },
             'd' => {
                 if (val.len != 1) {
                     if (c.parse_err == null) c.parse_err = "bad delete target";
@@ -215,7 +230,86 @@ pub fn parseControl(ctrl: []const u8) Control {
             else => {}, // forward-compat keys.
         }
     }
+    if (c.medium == 's') {
+        if (!c.has_action) c.action = .transmit;
+        if (bad_compression and c.parse_err == null) c.parse_err = "unsupported compression";
+    }
     return c;
+}
+
+fn shmStat(fd: i32, path: [*:0]const u8) !linux.Statx {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(fd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.EMPTY_PATH, .BASIC_STATS, &st);
+    if (linux.errno(rc) != .SUCCESS or !st.mask.TYPE or !st.mask.UID or !st.mask.NLINK or !st.mask.INO or !st.mask.SIZE) return error.BadShm;
+    if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.nlink != 1) return error.BadShm;
+    return st;
+}
+
+fn sameObject(a: *const linux.Statx, b: *const linux.Statx) bool {
+    return a.ino == b.ino and a.dev_major == b.dev_major and a.dev_minor == b.dev_minor;
+}
+
+pub const ShmImage = union(enum) {
+    raw: []u8,
+    png: png_mod.Decoded,
+};
+
+pub fn readShm(gpa: std.mem.Allocator, ctrl: Control, payload: []const u8, max_bytes: usize) !ShmImage {
+    var buf: [linux.NAME_MAX + 2]u8 = undefined;
+    const decoder = if (payload.len % 4 == 0) std.base64.standard.Decoder else std.base64.standard_no_pad.Decoder;
+    const len = try decoder.calcSizeForSlice(payload);
+    if (len == 0 or len >= buf.len) return error.BadShm;
+    try decoder.decode(buf[0..len], payload);
+    buf[len] = 0;
+    const name = buf[0..len :0];
+    const leaf = if (name[0] == '/') name[1..] else name;
+    if (leaf.len == 0 or leaf.len > linux.NAME_MAX or std.mem.indexOfAny(u8, leaf, "/\x00") != null or
+        std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..") or std.mem.startsWith(u8, leaf, "sem.")) return error.BadShm;
+
+    var path_buf: ["/dev/shm/".len + linux.NAME_MAX + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/dev/shm/{s}", .{leaf}, 0);
+    const before = try shmStat(linux.AT.FDCWD, path);
+    const flags = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
+    const fd = std.c.shm_open(name, @bitCast(flags), 0);
+    if (fd < 0) return error.BadShm;
+    defer _ = linux.close(fd);
+    const st = try shmStat(fd, "");
+    if (!sameObject(&st, &before) or ctrl.data_offset >= st.size) return error.BadShm;
+    const available = st.size - ctrl.data_offset;
+    const size: u64 = ctrl.data_size orelse available;
+    if (size == 0 or size > available or size > max_bytes) return error.BadShm;
+
+    var limit = max_bytes;
+    if (ctrl.format != .png) {
+        if (ctrl.img_w == 0 or ctrl.img_h == 0 or ctrl.img_w > 4096 or ctrl.img_h > 4096) return error.BadShm;
+        const bpp: usize = if (ctrl.format == .rgb) 3 else 4;
+        limit = @as(usize, ctrl.img_w) * ctrl.img_h * bpp;
+        if (limit > max_bytes or (!ctrl.compressed and size != limit)) return error.BadShm;
+    }
+    var data = try gpa.alloc(u8, @intCast(size));
+    errdefer gpa.free(data);
+    var n: usize = 0;
+    while (n < data.len) {
+        const rc = linux.pread(fd, data.ptr + n, data.len - n, @intCast(ctrl.data_offset + n));
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.BadShm;
+        n += rc;
+    }
+    if (ctrl.compressed) {
+        const raw = try inflate_mod.zlibDecompressBounded(gpa, data, limit);
+        gpa.free(data);
+        data = raw;
+        if (ctrl.format != .png and data.len != limit) return error.BadShm;
+    }
+    const png = if (ctrl.format == .png) try png_mod.decodeRgba(gpa, data, max_bytes / 4) else null;
+    errdefer if (png) |dec| gpa.free(dec.pixels);
+    const after = try shmStat(linux.AT.FDCWD, path);
+    if (!sameObject(&st, &after) or std.c.shm_unlink(name) != 0) return error.BadShm;
+    if (png) |dec| {
+        gpa.free(data);
+        return .{ .png = dec };
+    }
+    return .{ .raw = data };
 }
 
 /// Decode base64 payload into freshly allocated bytes. The decoded length
@@ -438,6 +532,21 @@ test "kitty control parse" {
     const c4 = parseControl("a=T,f=32,s=32,v=16,U=1");
     try std.testing.expectEqual(Action.transmit_and_place, c4.action);
     try std.testing.expect(c4.unicode_placeholder);
+}
+
+test "kitty shared memory control and names" {
+    const ctrl = parseControl("t=s,f=24,s=1,v=1,S=3,O=10");
+    try std.testing.expectEqual(Action.transmit, ctrl.action);
+    try std.testing.expectEqual(@as(?u32, 3), ctrl.data_size);
+    try std.testing.expectEqual(@as(u32, 10), ctrl.data_offset);
+    try std.testing.expect(parseControl("t=s,S=4294967296").parse_err != null);
+    try std.testing.expect(parseControl("t=s,O=-1").parse_err != null);
+    try std.testing.expect(parseControl("t=s,o=x").parse_err != null);
+    var buf: [512]u8 = undefined;
+    for ([_][]const u8{ "", "/", ".", "..", "//foo", "/foo/bar", "a\x00b", "/sem.test", &@as([256]u8, @splat(0x61)) }) |name| {
+        const n = base64.encode(&buf, name);
+        try std.testing.expectError(error.BadShm, readShm(std.testing.allocator, ctrl, buf[0..n], 1024));
+    }
 }
 
 test "kitty legacy place geometry parse" {

@@ -277,7 +277,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             const ctrl = kitty_mod.parseControl(ctrl_slice);
             // Continuation chunks carry no action key (raw base64 is not
             // k=v, so parse_err is meaningless here by design).
-            if (!ctrl.has_action) {
+            if (!ctrl.has_action and ctrl.medium != 's') {
                 self.kittyContinue(ctrl, payload);
                 return;
             }
@@ -290,7 +290,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             if (self.kitty_pending) self.abortKittyUpload();
             switch (ctrl.action) {
                 .transmit, .transmit_and_place => self.kittyTransmit(ctrl, payload),
-                .query => self.kittyQuery(ctrl),
+                .query => self.kittyQuery(ctrl, payload),
                 .delete => self.kittyDelete(ctrl),
                 .put => self.kittyPut(ctrl),
                 .unknown => self.replyKitty(ctrl.image_id, ctrl.quiet, "unsupported action"),
@@ -350,6 +350,21 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 self.replyKitty(id, q, "i and I mutually exclusive");
                 return;
             }
+            if (ctrl.medium == 's') {
+                if (ctrl.more) return self.replyKitty(id, q, "bad shared memory command");
+                const data = kitty_mod.readShm(self.gpa, ctrl, payload, cfg.kitty_b64_max_cap) catch {
+                    return self.replyKitty(id, q, "EBADF:Failed to read image file");
+                };
+                defer switch (data) {
+                    .raw => |raw| self.gpa.free(raw),
+                    .png => |dec| self.gpa.free(dec.pixels),
+                };
+                if (ctrl.action == .query) return self.replyKitty(id, q, null);
+                return switch (data) {
+                    .raw => |raw| self.kittyStoreRaw(ctrl, raw),
+                    .png => |dec| self.kittyStorePng(ctrl, dec),
+                };
+            }
             if (ctrl.more) {
                 // First chunk: stash control, accumulate payload, wait.
                 self.kitty_ctrl = ctrl;
@@ -405,6 +420,13 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 return;
             };
             defer self.gpa.free(raw);
+            self.kittyStoreRaw(ctrl, raw);
+        }
+
+        fn kittyStoreRaw(self: *Self, ctrl: kitty_mod.Control, raw: []const u8) void {
+            const id = ctrl.image_id;
+            const q = ctrl.quiet;
+            const expected = if (ctrl.medium == 's') @as(usize, ctrl.img_w) * ctrl.img_h * 4 else raw.len;
             // Re-transmit replaces: existing image + placements go first.
             if (id != 0) _ = self.images.deleteImage(id);
             if (self.images.total_bytes + expected > @as(usize, cfg.img_pool_max_bytes)) {
@@ -494,6 +516,12 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 return;
             };
             defer self.gpa.free(dec.pixels);
+            self.kittyStorePng(ctrl, dec);
+        }
+
+        fn kittyStorePng(self: *Self, ctrl: kitty_mod.Control, dec: png_mod.Decoded) void {
+            const id = ctrl.image_id;
+            const q = ctrl.quiet;
             if (id != 0) _ = self.images.deleteImage(id);
             if (self.images.total_bytes + dec.pixels.len * 4 > @as(usize, cfg.img_pool_max_bytes)) {
                 self.replyKitty(id, q, "ENOMEM");
@@ -837,11 +865,9 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         /// never-transmitted ids: the ratatui-image probe
         /// (`Gi=31,s=1,v=1,a=q,...`) requires byte-exact `Gi=<id>;OK`
         /// to select the kitty backend, matching real
-        /// kitty/ghostty/wezterm behavior. Shared-memory probes (t=s)
-        /// get an error instead: there is no shm transport here, and an
-        /// OK would make clients send images into the void (yazi's KgpOld
-        /// shm-first path fell back to nothing and previews stayed blank).
-        fn kittyQuery(self: *Self, ctrl: kitty_mod.Control) void {
+        /// kitty/ghostty/wezterm behavior.
+        fn kittyQuery(self: *Self, ctrl: kitty_mod.Control, payload: []const u8) void {
+            if (ctrl.medium == 's') return self.kittyTransmit(ctrl, payload);
             if (ctrl.medium != 'd' and ctrl.medium != 'f' and ctrl.medium != 't') {
                 self.replyKitty(ctrl.image_id, ctrl.quiet, "unsupported transmission medium");
                 return;
@@ -2873,8 +2899,6 @@ test "kitty transmit RGBA end-to-end" {
     sink.len = 0;
     ctx.parse("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Gi=31;OK") != null);
-    // Shared-memory probe must NOT answer OK: no shm transport exists.
-    // (Yazi sends images only via shm while it believes shm works.)
     sink.len = 0;
     ctx.parse("\x1b_Gi=916472805,s=1,v=1,a=q,t=s,f=24;AAAA\x1b\\");
     try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Gi=916472805;OK") == null);
@@ -3306,6 +3330,51 @@ test "kitty put, request-id, delete matrix" {
     try std.testing.expectEqual(@as(usize, 1), ctx.images.images.items.len);
     try std.testing.expect(ctx.images.findImage(21) != null);
     try std.testing.expect(ctx.images.findImage(id_b) == null);
+}
+
+test "kitty shared memory query, range and placement" {
+    var ctx = try Context(.{}).init(std.testing.allocator);
+    defer ctx.deinit();
+    const Sink = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        fn cb(user: ?*anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(user));
+            const n = @min(data.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..n], data[0..n]);
+            self.len += n;
+        }
+    };
+    var sink = Sink{};
+    ctx.onWrite(Sink.cb, &sink);
+    var buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrintSentinel(&buf, "/zinc-test-{d}-{d}", .{ linux.getpid(), nowNs() }, 0);
+    const flags = linux.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true };
+    var encoded: [128]u8 = undefined;
+    var seq: [256]u8 = undefined;
+    for (0..2) |i| {
+        const fd = std.c.shm_open(name, @bitCast(flags), 0o600);
+        try std.testing.expect(fd >= 0);
+        defer _ = linux.close(fd);
+        errdefer _ = std.c.shm_unlink(name);
+        try std.testing.expectEqual(@as(usize, 5), linux.write(fd, "_\xff\x00\x00_", 5));
+        const n = base64_mod.encode(&encoded, name[i..]);
+        sink.len = 0;
+        ctx.parse(try std.fmt.bufPrint(&seq, "\x1b_Ga=q,t=s,i=9,f=24,s=1,v=1,S=3,O=3;{s}\x1b\\", .{encoded[0..n]}));
+        try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Gi=9;EBADF") != null);
+        sink.len = 0;
+        if (i == 0) {
+            ctx.parse(try std.fmt.bufPrint(&seq, "\x1b_Ga=q,t=s,i=9,f=24,s=1,v=1,S=3,O=1;{s}\x1b\\", .{encoded[0..n]}));
+            try std.testing.expectEqualStrings("\x1b_Gi=9;OK\x1b\\", sink.buf[0..sink.len]);
+            try std.testing.expectEqual(@as(usize, 0), ctx.images.images.items.len);
+        } else {
+            ctx.parse(try std.fmt.bufPrint(&seq, "\x1b_Ga=T,t=s,i=9,f=24,s=1,v=1,S=3,O=1,q=2;{s}\x1b\\", .{encoded[0..n]}));
+            try std.testing.expectEqual(@as(usize, 0), sink.len);
+            try std.testing.expectEqual(@as(usize, 1), ctx.images.placements.items.len);
+            try std.testing.expectEqual(@as(u32, 0xFFFF0000), ctx.images.findImage(9).?.pixels[0]);
+        }
+        try std.testing.expect(std.c.shm_unlink(name) != 0);
+    }
 }
 
 test "kitty file transmission t=f and t=t" {
