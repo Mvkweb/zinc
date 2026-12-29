@@ -754,6 +754,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
         name_viewporter: u32 = 0,
         name_fractional_scale: u32 = 0,
         configured: bool = false,
+        /// Latest xdg_surface.configure serial awaiting an atomic commit
+        /// with a buffer matching the configured geometry (xdg-shell spec).
+        pending_configure_serial: ?u32 = null,
         running: bool = true,
         needs_render: bool = true,
         frame_pending: bool = false,
@@ -5138,7 +5141,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 );
             }
             // Nothing painted on CPU SHM AND nothing animating on Indium: skip commit.
-            if (dmg.empty and self.resize_settle_ms == 0 and self.flow.settled() and indium_settled) {
+            const has_pending_cfg = self.pending_configure_serial != null;
+            if (dmg.empty and self.resize_settle_ms == 0 and self.flow.settled() and indium_settled and !has_pending_cfg) {
                 self.needs_render = false;
                 return;
             }
@@ -5152,13 +5156,22 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     self.logical_h,
                 );
             }
-            if (!dmg.empty or self.resize_settle_ms > 0 or !self.flow.settled() or !self.indiumGpuActive()) {
+            if (!dmg.empty or self.resize_settle_ms > 0 or !self.flow.settled() or !self.indiumGpuActive() or has_pending_cfg) {
                 c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_ATTACH, self.buffer, @as(i32, 0), @as(i32, 0));
-                if (dmg.empty or self.resize_settle_ms > 0) {
+                if (dmg.empty or self.resize_settle_ms > 0 or has_pending_cfg) {
                     c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_DAMAGE_BUFFER, @as(i32, 0), @as(i32, 0), self.width, self.height);
                 } else {
                     c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_DAMAGE_BUFFER, dmg.x, dmg.y, dmg.w, dmg.h);
                 }
+            }
+            if (self.pending_configure_serial) |serial| {
+                if (self.xdg_surface) |xs| {
+                    if (self.logical_w > 0 and self.logical_h > 0) {
+                        c.wl_proxy_marshal(@ptrCast(xs), P.xdg_surface.SET_WINDOW_GEOMETRY, @as(i32, 0), @as(i32, 0), self.logical_w, self.logical_h);
+                    }
+                    c.wl_proxy_marshal(@ptrCast(xs), P.xdg_surface.ACK_CONFIGURE, serial);
+                }
+                self.pending_configure_serial = null;
             }
             if (self.frame_cb) |old| {
                 c.wl_proxy_destroy(@ptrCast(old));
@@ -5250,7 +5263,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 // timer wake can present before it (present is gated on
                 // !frame_pending), and hidden windows may withhold it for
                 // good — a fallback timer just spins at 60Hz.
-                if (self.needs_render and !self.frame_pending and !self.delayed_render.delayed) poll_timeout = 0;
+                if (self.needs_render and (!self.frame_pending or (self.pending_configure_serial != null and !self.is_resizing)) and !self.delayed_render.delayed) poll_timeout = 0;
                 // A persistent alternate screen gets its own padding even
                 // if the child goes idle. Window resizes already refit it.
                 const resize_deadline = if (self.resize_settle_ms > 0)
@@ -5465,7 +5478,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (cfg.selection and self.selEdgeTick(context_mod.nowMs())) {
                     self.needs_render = true;
                 }
-                if (self.needs_render and self.configured and !self.frame_pending and !self.delayed_render.delayed) {
+                if (self.needs_render and self.configured and (!self.frame_pending or (self.pending_configure_serial != null and !self.is_resizing)) and !self.delayed_render.delayed) {
                     self.present();
                 }
 
@@ -8720,9 +8733,13 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn appOnXdgConfigure(data: ?*anyopaque, xs: ?*P.XdgSurface, serial: u32) callconv(.c) void {
+            _ = xs;
             const self: *Self = @ptrCast(@alignCast(data));
-            c.wl_proxy_marshal(@ptrCast(xs), P.xdg_surface.ACK_CONFIGURE, serial);
-            c.wl_proxy_marshal(@ptrCast(self.surface), P.core.SURFACE_COMMIT);
+            // Per xdg-shell spec, defer ack_configure and wl_surface.commit
+            // until present() attaches a buffer matching the configured size.
+            // Committing early with the stale buffer makes KWin anchor snapped
+            // and maximized windows using the pre-resize dimensions.
+            self.pending_configure_serial = serial;
             self.configured = true;
             self.needs_render = true;
         }
@@ -9466,4 +9483,45 @@ test "focused block cursor renders cell glyph in cursor_text_color" {
     }
     try std.testing.expect(fill_px > 0);
     try std.testing.expect(text_px > 0);
+}
+
+test "xdg_surface configure defers ack serial and coalesces until present" {
+    const gpa = std.testing.allocator;
+    const s = try surface_mod.Surface(config_mod.full).init(gpa);
+    defer s.deinit(gpa);
+    var app = App(config_mod.full){
+        .gpa = gpa,
+        .io = std.testing.io,
+        .ctx = &s.ctx,
+        .ft_face = undefined,
+        .atlas = undefined,
+        .glyphs = .init(gpa),
+        .logical_w = 800,
+        .logical_h = 500,
+        .width = 800,
+        .height = 500,
+        .cell_w = 10,
+        .cell_h = 20,
+        .ascent = 15,
+    };
+    defer app.glyphs.deinit();
+    _ = try app.tabs.add(gpa, s);
+    defer app.tabs.deinit(gpa);
+
+    // Rapid configure sequence (e.g. KWin snap): appOnXdgConfigure must not
+    // touch Wayland proxies (surface/xdg_surface are null here) and must
+    // coalesce to the latest serial while preserving pending_resize.
+    App(config_mod.full).appOnToplevelConfigure(@ptrCast(&app), null, 960, 1040, null);
+    App(config_mod.full).appOnXdgConfigure(@ptrCast(&app), null, 41);
+    try std.testing.expect(app.configured);
+    try std.testing.expect(app.needs_render);
+    try std.testing.expectEqual(@as(?u32, 41), app.pending_configure_serial);
+    try std.testing.expectEqual(@as(i32, 960), app.pending_resize.?.w);
+    try std.testing.expectEqual(@as(i32, 1040), app.pending_resize.?.h);
+
+    App(config_mod.full).appOnToplevelConfigure(@ptrCast(&app), null, 1920, 1040, null);
+    App(config_mod.full).appOnXdgConfigure(@ptrCast(&app), null, 42);
+    try std.testing.expectEqual(@as(?u32, 42), app.pending_configure_serial);
+    try std.testing.expectEqual(@as(i32, 1920), app.pending_resize.?.w);
+    try std.testing.expectEqual(@as(i32, 1040), app.pending_resize.?.h);
 }
