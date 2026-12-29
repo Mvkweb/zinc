@@ -88,6 +88,7 @@ pub fn build(b: *std.Build) void {
     test_module.linkSystemLibrary("xkbcommon", .{});
     test_module.linkSystemLibrary("freetype2", .{ .preferred_link_mode = .dynamic });
     test_module.linkSystemLibrary("fontconfig", .{ .preferred_link_mode = .dynamic });
+    test_module.linkSystemLibrary("rt", .{});
     const unit_tests = b.addTest(.{
         .root_module = test_module,
     });

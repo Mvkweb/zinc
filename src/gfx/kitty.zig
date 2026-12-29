@@ -93,7 +93,6 @@ fn parseU32(s: []const u8) ?u32 {
 /// Parse `a=T,f=32,...` (no leading 'G', no payload). Never fails outright.
 pub fn parseControl(ctrl: []const u8) Control {
     var c = Control{};
-    var bad_compression = false;
     var it = std.mem.splitScalar(u8, ctrl, ',');
     while (it.next()) |tok| {
         if (tok.len < 3 or tok[1] != '=') {
@@ -164,7 +163,9 @@ pub fn parseControl(ctrl: []const u8) Control {
             },
             'o' => {
                 c.compressed = true;
-                if (!std.mem.eql(u8, val, "z")) bad_compression = true;
+                if (!std.mem.eql(u8, val, "z") and c.parse_err == null) {
+                    c.parse_err = "unsupported compression";
+                }
             },
             'd' => {
                 if (val.len != 1) {
@@ -230,9 +231,8 @@ pub fn parseControl(ctrl: []const u8) Control {
             else => {}, // forward-compat keys.
         }
     }
-    if (c.medium == 's') {
-        if (!c.has_action) c.action = .transmit;
-        if (bad_compression and c.parse_err == null) c.parse_err = "unsupported compression";
+    if (c.medium == 's' and !c.has_action) {
+        c.action = .transmit;
     }
     return c;
 }
@@ -263,29 +263,41 @@ pub fn readShm(gpa: std.mem.Allocator, ctrl: Control, payload: []const u8, max_b
     buf[len] = 0;
     const name = buf[0..len :0];
     const leaf = if (name[0] == '/') name[1..] else name;
-    if (leaf.len == 0 or leaf.len > linux.NAME_MAX or std.mem.indexOfAny(u8, leaf, "/\x00") != null or
+    if (leaf.len == 0 or leaf.len > linux.NAME_MAX or std.mem.findAny(u8, leaf, "/\x00") != null or
         std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..") or std.mem.startsWith(u8, leaf, "sem.")) return error.BadShm;
 
     var path_buf: ["/dev/shm/".len + linux.NAME_MAX + 1]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/dev/shm/{s}", .{leaf}, 0);
+    const path = try std.mem.printSentinel(&path_buf, "/dev/shm/{s}", .{leaf}, 0);
+    const shm_name = path["/dev/shm".len..];
     const before = try shmStat(linux.AT.FDCWD, path);
-    const flags = linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
-    const fd = std.c.shm_open(name, @bitCast(flags), 0);
+    const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true });
+    const fd = std.c.shm_open(shm_name, flags, 0);
     if (fd < 0) return error.BadShm;
     defer _ = linux.close(fd);
     const st = try shmStat(fd, "");
     if (!sameObject(&st, &before) or ctrl.data_offset >= st.size) return error.BadShm;
     const available = st.size - ctrl.data_offset;
-    const size: u64 = ctrl.data_size orelse available;
-    if (size == 0 or size > available or size > max_bytes) return error.BadShm;
 
     var limit = max_bytes;
     if (ctrl.format != .png) {
         if (ctrl.img_w == 0 or ctrl.img_h == 0 or ctrl.img_w > 4096 or ctrl.img_h > 4096) return error.BadShm;
         const bpp: usize = if (ctrl.format == .rgb) 3 else 4;
         limit = @as(usize, ctrl.img_w) * ctrl.img_h * bpp;
-        if (limit > max_bytes or (!ctrl.compressed and size != limit)) return error.BadShm;
+        if (limit > max_bytes) return error.BadShm;
     }
+
+    // S=0 or omitted means unspecified: uncompressed raw reads exact w*h*bpp
+    // (SHM objects may be page-aligned/larger); PNG and compressed read to EOF.
+    const requested = ctrl.data_size orelse 0;
+    const size: u64 = if (requested > 0)
+        requested
+    else if (!ctrl.compressed and ctrl.format != .png)
+        limit
+    else
+        available;
+    if (size == 0 or size > available or size > max_bytes) return error.BadShm;
+    if (ctrl.format != .png and !ctrl.compressed and size != limit) return error.BadShm;
+
     var data = try gpa.alloc(u8, @intCast(size));
     errdefer gpa.free(data);
     var n: usize = 0;
@@ -304,7 +316,7 @@ pub fn readShm(gpa: std.mem.Allocator, ctrl: Control, payload: []const u8, max_b
     const png = if (ctrl.format == .png) try png_mod.decodeRgba(gpa, data, max_bytes / 4) else null;
     errdefer if (png) |dec| gpa.free(dec.pixels);
     const after = try shmStat(linux.AT.FDCWD, path);
-    if (!sameObject(&st, &after) or std.c.shm_unlink(name) != 0) return error.BadShm;
+    if (!sameObject(&st, &after) or std.c.shm_unlink(shm_name) != 0) return error.BadShm;
     if (png) |dec| {
         gpa.free(data);
         return .{ .png = dec };

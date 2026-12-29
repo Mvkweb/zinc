@@ -426,7 +426,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         fn kittyStoreRaw(self: *Self, ctrl: kitty_mod.Control, raw: []const u8) void {
             const id = ctrl.image_id;
             const q = ctrl.quiet;
-            const expected = if (ctrl.medium == 's') @as(usize, ctrl.img_w) * ctrl.img_h * 4 else raw.len;
+            const expected = @as(usize, ctrl.img_w) * ctrl.img_h * 4;
             // Re-transmit replaces: existing image + placements go first.
             if (id != 0) _ = self.images.deleteImage(id);
             if (self.images.total_bytes + expected > @as(usize, cfg.img_pool_max_bytes)) {
@@ -3348,32 +3348,124 @@ test "kitty shared memory query, range and placement" {
     var sink = Sink{};
     ctx.onWrite(Sink.cb, &sink);
     var buf: [64]u8 = undefined;
-    const name = try std.fmt.bufPrintSentinel(&buf, "/zinc-test-{d}-{d}", .{ linux.getpid(), nowNs() }, 0);
-    const flags = linux.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true };
+    const name = try std.mem.printSentinel(&buf, "/zinc-test-{d}-{d}", .{ linux.getpid(), nowNs() }, 0);
+    const flags: c_int = @bitCast(std.c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
     var encoded: [128]u8 = undefined;
     var seq: [256]u8 = undefined;
     for (0..2) |i| {
-        const fd = std.c.shm_open(name, @bitCast(flags), 0o600);
+        const fd = std.c.shm_open(name, flags, 0o600);
         try std.testing.expect(fd >= 0);
         defer _ = linux.close(fd);
         errdefer _ = std.c.shm_unlink(name);
         try std.testing.expectEqual(@as(usize, 5), linux.write(fd, "_\xff\x00\x00_", 5));
         const n = base64_mod.encode(&encoded, name[i..]);
         sink.len = 0;
-        ctx.parse(try std.fmt.bufPrint(&seq, "\x1b_Ga=q,t=s,i=9,f=24,s=1,v=1,S=3,O=3;{s}\x1b\\", .{encoded[0..n]}));
-        try std.testing.expect(std.mem.indexOf(u8, sink.buf[0..sink.len], "Gi=9;EBADF") != null);
+        ctx.parse(try std.mem.print(&seq, "\x1b_Ga=q,t=s,i=9,f=24,s=1,v=1,S=3,O=3;{s}\x1b\\", .{encoded[0..n]}));
+        try std.testing.expect(std.mem.find(u8, sink.buf[0..sink.len], "Gi=9;EBADF") != null);
         sink.len = 0;
         if (i == 0) {
-            ctx.parse(try std.fmt.bufPrint(&seq, "\x1b_Ga=q,t=s,i=9,f=24,s=1,v=1,S=3,O=1;{s}\x1b\\", .{encoded[0..n]}));
+            ctx.parse(try std.mem.print(&seq, "\x1b_Ga=q,t=s,i=9,f=24,s=1,v=1,S=3,O=1;{s}\x1b\\", .{encoded[0..n]}));
             try std.testing.expectEqualStrings("\x1b_Gi=9;OK\x1b\\", sink.buf[0..sink.len]);
             try std.testing.expectEqual(@as(usize, 0), ctx.images.images.items.len);
         } else {
-            ctx.parse(try std.fmt.bufPrint(&seq, "\x1b_Ga=T,t=s,i=9,f=24,s=1,v=1,S=3,O=1,q=2;{s}\x1b\\", .{encoded[0..n]}));
+            ctx.parse(try std.mem.print(&seq, "\x1b_Ga=T,t=s,i=9,f=24,s=1,v=1,S=3,O=1,q=2;{s}\x1b\\", .{encoded[0..n]}));
             try std.testing.expectEqual(@as(usize, 0), sink.len);
             try std.testing.expectEqual(@as(usize, 1), ctx.images.placements.items.len);
             try std.testing.expectEqual(@as(u32, 0xFFFF0000), ctx.images.findImage(9).?.pixels[0]);
         }
         try std.testing.expect(std.c.shm_unlink(name) != 0);
+    }
+
+    // Page-aligned / oversized SHM with S omitted or S=0 (raw RGB/RGBA),
+    // explicit wrong S rejected, and implicit a=t (no action key).
+    {
+        const page_name = try std.mem.printSentinel(&buf, "/zinc-page-{d}-{d}", .{ linux.getpid(), nowNs() }, 0);
+        const pfd = std.c.shm_open(page_name, flags, 0o600);
+        try std.testing.expect(pfd >= 0);
+        defer _ = linux.close(pfd);
+        errdefer _ = std.c.shm_unlink(page_name);
+        var page: [4096]u8 = @splat(0);
+        // 1x1 green RGB at offset 0, blue RGB at offset 4.
+        page[0] = 0x00;
+        page[1] = 0xFF;
+        page[2] = 0x00;
+        page[4] = 0x00;
+        page[5] = 0x00;
+        page[6] = 0xFF;
+        try std.testing.expectEqual(@as(usize, 4096), linux.write(pfd, &page, page.len));
+        const n = base64_mod.encode(&encoded, page_name);
+
+        // Explicit mismatched S=4 for 1x1 RGB (expects 3) must fail without unlinking.
+        sink.len = 0;
+        ctx.parse(try std.mem.print(&seq, "\x1b_Ga=q,t=s,i=10,f=24,s=1,v=1,S=4;{s}\x1b\\", .{encoded[0..n]}));
+        try std.testing.expect(std.mem.find(u8, sink.buf[0..sink.len], "Gi=10;EBADF") != null);
+
+        // Omitted S on 4096-byte SHM reads exact 3 bytes and unlinks.
+        sink.len = 0;
+        ctx.parse(try std.mem.print(&seq, "\x1b_Gt=s,i=10,f=24,s=1,v=1;{s}\x1b\\", .{encoded[0..n]}));
+        try std.testing.expectEqualStrings("\x1b_Gi=10;OK\x1b\\", sink.buf[0..sink.len]);
+        try std.testing.expectEqual(@as(u32, 0xFF00FF00), ctx.images.findImage(10).?.pixels[0]);
+        try std.testing.expect(std.c.shm_unlink(page_name) != 0);
+
+        // S=0 with offset O=4 on 4096-byte SHM also reads exact 3 bytes.
+        const pfd2 = std.c.shm_open(page_name, flags, 0o600);
+        try std.testing.expect(pfd2 >= 0);
+        defer _ = linux.close(pfd2);
+        errdefer _ = std.c.shm_unlink(page_name);
+        try std.testing.expectEqual(@as(usize, 4096), linux.write(pfd2, &page, page.len));
+        sink.len = 0;
+        ctx.parse(try std.mem.print(&seq, "\x1b_Ga=T,t=s,i=11,f=24,s=1,v=1,S=0,O=4;{s}\x1b\\", .{encoded[0..n]}));
+        try std.testing.expectEqualStrings("\x1b_Gi=11;OK\x1b\\", sink.buf[0..sink.len]);
+        try std.testing.expectEqual(@as(u32, 0xFF0000FF), ctx.images.findImage(11).?.pixels[0]);
+        try std.testing.expect(std.c.shm_unlink(page_name) != 0);
+    }
+
+    // PNG (f=100) and zlib-compressed RGBA (o=z) over SHM.
+    {
+        // Minimal 1x1 red RGBA PNG (valid zlib + CRC).
+        const png_1x1 = [_]u8{
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+            0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+            0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        };
+        const png_name = try std.mem.printSentinel(&buf, "/zinc-png-{d}-{d}", .{ linux.getpid(), nowNs() }, 0);
+        const pfd = std.c.shm_open(png_name, flags, 0o600);
+        try std.testing.expect(pfd >= 0);
+        defer _ = linux.close(pfd);
+        errdefer _ = std.c.shm_unlink(png_name);
+        try std.testing.expectEqual(png_1x1.len, linux.write(pfd, &png_1x1, png_1x1.len));
+        const n = base64_mod.encode(&encoded, png_name);
+        sink.len = 0;
+        ctx.parse(try std.mem.print(&seq, "\x1b_Ga=T,t=s,i=12,f=100;{s}\x1b\\", .{encoded[0..n]}));
+        try std.testing.expectEqualStrings("\x1b_Gi=12;OK\x1b\\", sink.buf[0..sink.len]);
+        try std.testing.expectEqual(@as(u32, 0xFFFF0000), ctx.images.findImage(12).?.pixels[0]);
+        try std.testing.expect(std.c.shm_unlink(png_name) != 0);
+
+        // Uncompressed stored zlib stream for 1x1 RGBA (0x12, 0x34, 0x56, 0xFF).
+        // Adler32: s1 = 1 + 0x12 + 0x34 + 0x56 + 0xFF = 0x19C; s2 = 0x13 + 0x47 + 0x9D + 0x19C = 0x293.
+        const z_1x1 = [_]u8{
+            0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF,
+            0x12, 0x34, 0x56, 0xFF, 0x02, 0x93, 0x01,
+            0x9C,
+        };
+        const z_name = try std.mem.printSentinel(&buf, "/zinc-zlib-{d}-{d}", .{ linux.getpid(), nowNs() }, 0);
+        const zfd = std.c.shm_open(z_name, flags, 0o600);
+        try std.testing.expect(zfd >= 0);
+        defer _ = linux.close(zfd);
+        errdefer _ = std.c.shm_unlink(z_name);
+        try std.testing.expectEqual(z_1x1.len, linux.write(zfd, &z_1x1, z_1x1.len));
+        const zn = base64_mod.encode(&encoded, z_name);
+        sink.len = 0;
+        ctx.parse(try std.mem.print(&seq, "\x1b_Ga=T,t=s,i=13,f=32,s=1,v=1,o=z;{s}\x1b\\", .{encoded[0..zn]}));
+        try std.testing.expectEqualStrings("\x1b_Gi=13;OK\x1b\\", sink.buf[0..sink.len]);
+        try std.testing.expectEqual(@as(u32, 0xFF123456), ctx.images.findImage(13).?.pixels[0]);
+        try std.testing.expect(std.c.shm_unlink(z_name) != 0);
     }
 }
 
