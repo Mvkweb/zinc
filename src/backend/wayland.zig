@@ -760,6 +760,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
         running: bool = true,
         needs_render: bool = true,
         frame_pending: bool = false,
+        sync_frame_deadline_ms: i64 = 0,
         pending_resize: ?struct { w: i32, h: i32 } = null,
         resize_settle_ms: i64 = 0,
         is_resizing: bool = false,
@@ -2903,6 +2904,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
         /// re-fit the grid, refresh title/cwd/cursor and force a full frame.
         fn postActivate(self: *Self) void {
             const s = self.activeSurface();
+            self.sync_frame_deadline_ms = 0;
+            s.ctx.endSyncOutput();
             s.activity = false;
             s.ctx.onCwdChange(cwdChanged, null);
             self.clearHover();
@@ -3039,6 +3042,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             s.pty_out_q.clearRetainingCapacity();
             s.pty_out_off = 0;
             s.activity = false;
+            s.ctx.endSyncOutput();
             s.ctx.parse("\r\n[process exited]\r\n");
             self.needs_render = true;
         }
@@ -4925,7 +4929,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
             self.recomputeGrid();
         }
 
+        fn renderWaitMs(self: *Self) ?i32 {
+            if (!self.needs_render or !self.configured or self.delayed_render.delayed) return null;
+            if (self.pending_configure_serial != null and !self.is_resizing) return 0;
+            if (self.frame_pending) return null;
+            if (self.pending_resize != null or self.ctx.sync_output_deadline_ms == 0) return 0;
+            if (self.sync_frame_deadline_ms == 0) self.sync_frame_deadline_ms = self.ctx.sync_output_deadline_ms;
+            return @intCast(@max(0, self.sync_frame_deadline_ms - context_mod.nowMs()));
+        }
+
         fn present(self: *Self) void {
+            self.sync_frame_deadline_ms = 0;
+            self.ctx.endSyncOutput();
             self.disarmDelayedRender();
             if (self.pending_resize) |p| {
                 self.pending_resize = null;
@@ -5259,11 +5274,9 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     break;
                 };
                 var poll_timeout: i32 = self.ctx.getTimeoutMs();
-                // A pending frame callback arrives on wl_fd (polled): no
-                // timer wake can present before it (present is gated on
-                // !frame_pending), and hidden windows may withhold it for
-                // good — a fallback timer just spins at 60Hz.
-                if (self.needs_render and (!self.frame_pending or (self.pending_configure_serial != null and !self.is_resizing)) and !self.delayed_render.delayed) poll_timeout = 0;
+                if (self.renderWaitMs()) |wait| {
+                    poll_timeout = if (poll_timeout < 0) wait else @min(poll_timeout, wait);
+                }
                 // A persistent alternate screen gets its own padding even
                 // if the child goes idle. Window resizes already refit it.
                 const resize_deadline = if (self.resize_settle_ms > 0)
@@ -5360,14 +5373,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
                             }
                             if (is_active) saw_pty_data = true;
                             self.tracePty(pty_buf[0..rrc]);
-                            // Parse first, answerQueries second: replies must
-                            // go out in byte-arrival order (see ghostty/zt).
                             const prev_mouse_mode = s.ctx.mouse_mode;
                             const prev_alt = s.ctx.alt_active;
                             const prev_title_len = s.ctx.title_len;
-                            s.ctx.parse(pty_buf[0..rrc]);
+                            s.ctx.parsePty(pty_buf[0..rrc]);
                             self.syncIndiumClearStateFor(s);
-                            s.ctx.answerQueries(pty_buf[0..rrc]);
                             if (s.ctx.title_len != prev_title_len) {
                                 if (is_active) self.updateWindowTitle();
                                 self.needs_render = true; // tab bar label
@@ -5478,9 +5488,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 if (cfg.selection and self.selEdgeTick(context_mod.nowMs())) {
                     self.needs_render = true;
                 }
-                if (self.needs_render and self.configured and (!self.frame_pending or (self.pending_configure_serial != null and !self.is_resizing)) and !self.delayed_render.delayed) {
-                    self.present();
-                }
+                if (self.renderWaitMs() == 0) self.present();
 
                 // Idle settle trimming: if no PTY or input activity for 2000ms, reclaim free arena memory to Linux.
                 const now_idle = context_mod.nowMs();
@@ -9342,6 +9350,45 @@ test "reloadConfig preserves live OSC colors unless config color changed" {
     A.applyReloadColors(&ctx, &edited, &unchanged);
     try std.testing.expectEqual(C.Theme.default.palette[3], ctx.palette[3]);
     try std.testing.expectEqual(C.Theme.default.palette[100], ctx.palette[100]);
+}
+
+test "synchronized output bounds the wait for a frame" {
+    const gpa = std.testing.allocator;
+    const s = try surface_mod.Surface(config_mod.full).init(gpa);
+    defer s.deinit(gpa);
+    var app = App(config_mod.full){
+        .gpa = gpa,
+        .io = std.testing.io,
+        .ctx = &s.ctx,
+        .ft_face = undefined,
+        .atlas = undefined,
+        .glyphs = .init(gpa),
+        .cell_w = 10,
+        .cell_h = 20,
+        .ascent = 15,
+        .configured = true,
+        .needs_render = true,
+    };
+    defer app.glyphs.deinit();
+    s.ctx.parsePty("\x1b[?2026h");
+    const wait = app.renderWaitMs().?;
+    try std.testing.expect(wait > 0 and wait <= 250);
+    s.ctx.parsePty("\x1b[?2026l");
+    try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
+    app.sync_frame_deadline_ms = context_mod.nowMs() - 1;
+    s.ctx.parsePty("\x1b[?2026h");
+    try std.testing.expect(s.ctx.syncOutputWaitMs() > 0);
+    try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
+    app.sync_frame_deadline_ms = 0;
+    app.pending_resize = .{ .w = 800, .h = 600 };
+    try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
+    app.pending_resize = null;
+    app.frame_pending = true;
+    try std.testing.expectEqual(@as(?i32, null), app.renderWaitMs());
+    app.pending_configure_serial = 42;
+    try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
+    app.is_resizing = true;
+    try std.testing.expectEqual(@as(?i32, null), app.renderWaitMs());
 }
 
 test "delayed render coalesces burst within upper bound" {

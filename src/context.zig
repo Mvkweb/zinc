@@ -129,6 +129,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
         base_cursor_style: config_mod.CursorStyle = cfg.cursor_style,
         /// DECSET 25: cursor visibility.
         show_cursor: bool = true,
+        sync_output_deadline_ms: i64 = 0,
         /// Window focus + DECSET 1004 reporting.
         focused: bool = false,
         focus_tracking: bool = false,
@@ -981,6 +982,15 @@ pub fn Context(comptime cfg: config_mod.Config) type {
 
         /// Feed PTY bytes into the state machine. Snaps view to follow.
         pub fn parse(self: *Self, data: []const u8) void {
+            self.parseBytes(data, false);
+        }
+
+        pub fn parsePty(self: *Self, data: []const u8) void {
+            self.parseBytes(data, true);
+        }
+
+        fn parseBytes(self: *Self, data: []const u8, comptime answer: bool) void {
+            var query_start: usize = 0;
             // Parked in history (view_offset > 0)? Hold the viewport:
             // output scrolls underneath and the user returns via wheel,
             // PgDn, or any keypress (sendToPty re-follows). Only a live
@@ -1075,7 +1085,15 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 const act = self.parser.feed(b);
                 i += 1;
                 if (act) |a| self.apply(a);
+                if (answer and b == 'p' and st == .csi_param) {
+                    const pending = data[query_start..i];
+                    const start = std.mem.lastIndexOfScalar(u8, pending, 0x1B) orelse 0;
+                    if (start != 0) self.answerQueries(pending[0..start]);
+                    self.answerQueries(pending[start..]);
+                    query_start = i;
+                }
             }
+            if (answer and query_start < data.len) self.answerQueries(data[query_start..]);
         }
 
         inline fn decLineActive(self: *const Self) bool {
@@ -1400,6 +1418,11 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                             1006 => self.mouse_sgr = set,
                             1004 => self.focus_tracking = set,
                             2004 => self.bracketed_paste = set,
+                            2026 => if (set) {
+                                if (self.syncOutputWaitMs() == 0) self.sync_output_deadline_ms = nowMs() + 250;
+                            } else {
+                                self.endSyncOutput();
+                            },
                             else => {},
                         } else switch (p) {
                             4 => self.insert_mode = set, // IRM
@@ -1679,6 +1702,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 1004 => if (self.focus_tracking) 1 else 2,
                 1006 => if (!cfg.mouse) 4 else if (self.mouse_sgr) 1 else 2,
                 2004 => if (self.bracketed_paste) 1 else 2,
+                2026 => if (self.syncOutputWaitMs() > 0) 1 else 2,
                 else => 0,
             };
         }
@@ -1869,7 +1893,17 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 replied = true;
             }
             if (replied) {
-                self.q_overlap_len = 0; // don't answer the same query twice
+                self.q_overlap_len = 0;
+                const end = win.len - @as(usize, @intFromBool(win[win.len - 1] == 0x1B));
+                if (std.mem.lastIndexOfScalar(u8, win[0..end], 0x1B)) |pos| {
+                    const tail = win[pos..];
+                    if (std.mem.startsWith(u8, tail, "\x1bP$q") and std.mem.indexOf(u8, tail, "\x1b\\") == null) {
+                        self.pushOverlap(tail);
+                        return;
+                    }
+                    if (end == win.len and !queryAt(win, pos)) self.pushOverlap(tail);
+                }
+                if (end != win.len) self.pushOverlap(win[end..]);
             } else {
                 const keep = @min(win.len, 16);
                 @memcpy(self.q_overlap[0..keep], win[win.len - keep ..]);
@@ -2567,7 +2601,17 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             self.grid.markRowsDirty(self.cursor_row, self.cursor_row);
         }
 
+        pub fn endSyncOutput(self: *Self) void {
+            self.sync_output_deadline_ms = 0;
+        }
+
+        pub fn syncOutputWaitMs(self: *const Self) i32 {
+            if (self.sync_output_deadline_ms == 0) return 0;
+            return @intCast(@max(0, self.sync_output_deadline_ms - nowMs()));
+        }
+
         fn reset(self: *Self) void {
+            self.endSyncOutput();
             const CellT = cell_mod.Cell(cfg);
             const blank = CellT{};
             // RIS clears all visible images on both buffers.
@@ -3772,7 +3816,7 @@ test "answerQueries replies DECRQSS and DECRQM for cursor shape/blink" {
 
     // Runtime defaults synced from App: steady bar -> 6 q, blink off -> 12;2$y.
     ctx.answerQueries("\x1bP$q q\x1b\\\x1b[?12$p\x1b[?2026$p\x1b[c");
-    try std.testing.expectEqualStrings("\x1bP1$r6 q\x1b\\\x1b[?12;2$y\x1b[?2026;0$y\x1b[?1;2c", sink.buf[0..sink.len]);
+    try std.testing.expectEqualStrings("\x1bP1$r6 q\x1b\\\x1b[?12;2$y\x1b[?2026;2$y\x1b[?1;2c", sink.buf[0..sink.len]);
 
     // Split DECRQSS across chunks and DECSCUSR override updates reply.
     sink.len = 0;
@@ -3787,6 +3831,45 @@ test "answerQueries replies DECRQSS and DECRQM for cursor shape/blink" {
     ctx.parse("\x1b[2 q");
     ctx.answerQueries("\x1bP$q q\x1b\\\x1bP$qm\x1b\\");
     try std.testing.expectEqualStrings("\x1bP1$r2 q\x1b\\\x1bP0$r\x1b\\", sink.buf[0..sink.len]);
+
+    sink.len = 0;
+    ctx.parsePty("\x1b[?2026h\x1b[?2026$p\x1b[?2026l\x1b[?2026$p");
+    try std.testing.expectEqualStrings("\x1b[?2026;1$y\x1b[?2026;2$y", sink.buf[0..sink.len]);
+    try std.testing.expectEqual(@as(i64, 0), ctx.sync_output_deadline_ms);
+    ctx.parsePty("\x1b[?2026h");
+    const deadline = ctx.sync_output_deadline_ms;
+    ctx.parsePty("\x1b[?2026h");
+    try std.testing.expectEqual(deadline, ctx.sync_output_deadline_ms);
+    ctx.sync_output_deadline_ms = nowMs() - 1;
+    try std.testing.expectEqual(@as(i32, 0), ctx.syncOutputWaitMs());
+    ctx.parsePty("\x1b[?2026l\x1b[?2026h");
+    try std.testing.expect(ctx.syncOutputWaitMs() > 0);
+
+    sink.len = 0;
+    ctx.parsePty("\x1b[5n\x1b[?2026$");
+    ctx.parsePty("p\x1b[?2026l");
+    try std.testing.expectEqualStrings("\x1b[0n\x1b[?2026;1$y", sink.buf[0..sink.len]);
+    sink.len = 0;
+    ctx.parsePty("\x1b[5n\x1bP$q q\x1b");
+    ctx.parsePty("\\");
+    try std.testing.expectEqualStrings("\x1b[0n\x1bP1$r2 q\x1b\\", sink.buf[0..sink.len]);
+    for (0..7) |i| {
+        const osc = "\x1b]10;?\x07";
+        sink.len = 0;
+        ctx.parsePty(("\x1b[5n" ++ osc)[0 .. 4 + i]);
+        ctx.parsePty(osc[i..]);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sink.buf[0..sink.len], "\x1b[0n"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sink.buf[0..sink.len], "rgb:"));
+    }
+    const queries = "\x1b[5n\x1b[?2026$p";
+    for (0..queries.len + 1) |i| {
+        sink.len = 0;
+        ctx.parsePty(queries[0..i]);
+        ctx.parsePty(queries[i..]);
+        try std.testing.expectEqualStrings("\x1b[0n\x1b[?2026;2$y", sink.buf[0..sink.len]);
+    }
+    ctx.parsePty("\x1b[?2026h\x1bc");
+    try std.testing.expectEqual(@as(i32, 0), ctx.syncOutputWaitMs());
 }
 
 test "su/sd scroll the scroll region, cursor stays" {
