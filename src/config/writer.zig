@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const loader = @import("loader.zig");
+const config_parser = @import("parser.zig");
 
 pub const ConfigEdit = struct {
     key: []const u8,
@@ -31,6 +32,27 @@ fn activeLineKey(line: []const u8) ?[]const u8 {
     const eq = std.mem.indexOfScalar(u8, t, '=') orelse return null;
     const k = std.mem.trim(u8, t[0..eq], " \t");
     return if (k.len > 0) k else null;
+}
+
+/// Rewrite the last active line that sets the same palette color, keeping its
+/// spelling (`regular1`, `color1` or `palette = 1=`). Theme files mix these
+/// and the last one wins, so matching on the key alone could write a line
+/// that a later one overrides.
+fn rewritePaletteLine(gpa: std.mem.Allocator, lines: []const []const u8, edit: ConfigEdit) !?struct { at: usize, line: []u8 } {
+    const want = config_parser.paletteKeyIndex(edit.key) orelse return null;
+    var ri = lines.len;
+    while (ri > 0) {
+        ri -= 1;
+        const key = activeLineKey(lines[ri]) orelse continue;
+        const eq = std.mem.findScalar(u8, lines[ri], '=') orelse continue;
+        if (config_parser.paletteLineIndex(key, lines[ri][eq + 1 ..]) != want) continue;
+        const line = if (std.ascii.eqlIgnoreCase(key, "palette"))
+            try std.fmt.allocPrint(gpa, "{s} = {d}={s}", .{ key, want, edit.value })
+        else
+            try std.fmt.allocPrint(gpa, "{s} = {s}", .{ key, edit.value });
+        return .{ .at = ri, .line = line };
+    }
+    return null;
 }
 
 fn commentedTemplateKey(line: []const u8) ?[]const u8 {
@@ -73,6 +95,12 @@ pub fn updateContent(gpa: std.mem.Allocator, src: []const u8, edits: []const Con
 
     for (edits) |edit| {
         var replaced = false;
+        if (try rewritePaletteLine(gpa, lines.items, edit)) |pal| {
+            errdefer gpa.free(pal.line);
+            try owned.append(gpa, pal.line);
+            lines.items[pal.at] = pal.line;
+            continue;
+        }
         // 1. Prefer replacing the last active (uncommented) line for this key.
         var ri = lines.items.len;
         while (ri > 0) {
@@ -237,6 +265,39 @@ test "updateContent preserves comments and edits active keys atomically" {
     try std.testing.expect(std.mem.indexOf(u8, out, "# editor-command = \"code") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "editor-command = \"zed {file}:{line}:{col}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "cursor-style = block") != null);
+}
+
+test "palette edits keep the theme file's own spelling" {
+    const gpa = std.testing.allocator;
+    const out = try updateContent(gpa,
+        \\regular1 = #111111
+        \\# regular2 = #7f9f7f
+        \\color9 = #999999
+        \\palette = 1=#222222
+        \\palette = 10=#aaaaaa
+        \\
+    , &.{
+        .{ .key = "regular1", .value = "#abcdef" },
+        .{ .key = "regular2", .value = "#00ff00" },
+        .{ .key = "bright1", .value = "#ff0000" },
+        .{ .key = "bright7", .value = "#ffffff" },
+    });
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings(
+        \\regular1 = #111111
+        \\regular2 = #00ff00
+        \\color9 = #ff0000
+        \\palette = 1=#abcdef
+        \\palette = 10=#aaaaaa
+        \\bright7 = #ffffff
+        \\
+    , out);
+
+    var rc = config_parser.RuntimeConfig{};
+    defer rc.deinit(gpa);
+    config_parser.parse(out, &rc, gpa);
+    try std.testing.expectEqual(@as(?u32, 0xABCDEF), rc.palette[1]);
+    try std.testing.expectEqual(@as(?u32, 0xFF0000), rc.palette[9]);
 }
 
 test "applyEditsAt writes clean parseable config on disk" {

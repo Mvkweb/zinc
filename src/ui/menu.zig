@@ -113,6 +113,40 @@ const HERO_WORD_PX: u16 = 74;
 const HERO_NUM_PX: u16 = 22;
 const SW_RIPPLE_MS: f32 = 560.0;
 
+// Color palette row: 16 dots that unfold into a 2x8 swatch grid plus a line
+// of sample output.
+const PAL_MS: f32 = 300.0;
+const PAL_GAP: i32 = 8;
+const PAL_SWATCH_H: i32 = 32;
+const PAL_SAMPLE_H: i32 = 34;
+const PAL_GRID_H: i32 = PAL_SWATCH_H * 2 + PAL_GAP;
+const PAL_TOP: i32 = 8;
+const PAL_EXTRA_H: i32 = PAL_TOP + PAL_GRID_H + 10 + PAL_SAMPLE_H + 12;
+/// `hover_sub` of swatch 0.
+const PAL_SUB: u8 = 16;
+
+const ANSI_NAMES = [16][]const u8{
+    "Black",        "Red",        "Green",        "Yellow",        "Blue",        "Magenta",        "Cyan",        "White",
+    "Bright Black", "Bright Red", "Bright Green", "Bright Yellow", "Bright Blue", "Bright Magenta", "Bright Cyan", "Bright White",
+};
+const ANSI_KEYS = [16][]const u8{
+    "regular0", "regular1", "regular2", "regular3", "regular4", "regular5", "regular6", "regular7",
+    "bright0",  "bright1",  "bright2",  "bright3",  "bright4",  "bright5",  "bright6",  "bright7",
+};
+
+const PAL_SAMPLE = [_]struct { text: []const u8, ansi: ?u8 }{
+    .{ .text = "~/zinc", .ansi = 4 },
+    .{ .text = "main", .ansi = 5 },
+    .{ .text = "+12", .ansi = 2 },
+    .{ .text = "-3", .ansi = 1 },
+    .{ .text = "readme", .ansi = null },
+    .{ .text = "src/", .ansi = 12 },
+    .{ .text = "run.sh", .ansi = 10 },
+    .{ .text = "warning", .ansi = 3 },
+    .{ .text = "error", .ansi = 9 },
+    .{ .text = "note", .ansi = 6 },
+};
+
 const SettingId = enum {
     // Look
     bg_opacity,
@@ -128,6 +162,7 @@ const SettingId = enum {
     col_cursor,
     col_cursor_text,
     col_link,
+    palette,
     // Cursor
     cursor_style,
     cursor_blink,
@@ -175,6 +210,7 @@ const ControlKind = enum {
     color,
     text,
     editor_picker,
+    palette,
 };
 
 const SettingRowDef = struct {
@@ -199,6 +235,8 @@ const LOOK_ROWS = [_]SettingRowDef{
     .{ .id = .col_cursor, .title = "Cursor Color", .desc = "Active cursor block / beam color", .kind = .color },
     .{ .id = .col_cursor_text, .title = "Cursor Text Color", .desc = "Character color under a focused block cursor", .kind = .color },
     .{ .id = .col_link, .title = "Link Color", .desc = "Hyperlink underline accent", .kind = .color },
+    // Unfolds, so it has to stay last: every row above has a fixed offset.
+    .{ .id = .palette, .title = "Color Palette", .desc = "16 ANSI colors for ls, git and prompts", .kind = .palette },
 };
 
 const CURSOR_ROWS = [_]SettingRowDef{
@@ -442,6 +480,7 @@ pub const SettingsSnapshot = struct {
     cursor_color: u32 = 0xDCDCCC,
     cursor_text_color: u32 = 0x0B0F11,
     link_color: u32 = 0x8CD0D3,
+    ansi: [16]u32 = config_mod.full.ansi,
 
     cursor_style: config_mod.CursorStyle = .bar,
     cursor_blink: bool = true,
@@ -530,6 +569,7 @@ pub const SettingsSnapshot = struct {
             .login_shell = rc.login_shell orelse base.login_shell,
             .session_inherit_cwd = rc.session_inherit_cwd orelse base.session_inherit_cwd,
         };
+        for (&s.ansi, base.ansi, rc.palette[0..16]) |*out, def, set| out.* = set orelse def;
         if (rc.font_family) |ff| {
             const n = @min(ff.len, s.font_family_buf.len);
             @memcpy(s.font_family_buf[0..n], ff[0..n]);
@@ -586,10 +626,17 @@ const EditorPickerState = struct {
 
 const ColorPickerState = struct {
     target_id: SettingId,
+    /// Set when editing one color of the `.palette` row.
+    ansi: ?u8 = null,
     hex_buf: [16]u8 = @splat(0),
     hex_len: usize = 0,
     hover_swatch: ?usize = null,
     hover_btn: u8 = 0, // 0=none, 1=default, 2=cancel, 3=apply
+
+    fn setHex(self: *ColorPickerState, col: u32) void {
+        const s = std.mem.print(&self.hex_buf, "#{x:0>6}", .{col & 0xFFFFFF}) catch unreachable;
+        self.hex_len = s.len;
+    }
 };
 
 const InlineTextEdit = struct {
@@ -761,6 +808,13 @@ pub const Menu = struct {
 
     theme: Theme = .{},
     palette: [256]u32 = @splat(0),
+    term_bg: u32 = 0,
+    term_fg: u32 = 0,
+    pal_open: bool = false,
+    /// 0 = folded, 1 = unfolded; moves linearly, eased when drawn.
+    pal_t: f32 = 0,
+    /// Swatch under keyboard focus.
+    pal_focus: ?u8 = null,
     snap: SettingsSnapshot = .{},
     renderer_label: []const u8 = "GLES 3.0",
     shell_label: []const u8 = "sh",
@@ -822,6 +876,10 @@ pub const Menu = struct {
         self.sw_anims = @splat(.{});
         self.text_edit = null;
         self.color_picker = null;
+        self.pal_open = false;
+        self.pal_t = 0;
+        self.pal_focus = null;
+        self.scroll_y[@backingInt(Category.look)] = @min(self.scroll_y[@backingInt(Category.look)], self.maxScroll(.look));
         self.hero = null;
         self.hero_atlas_gen = 0;
     }
@@ -873,6 +931,8 @@ pub const Menu = struct {
     pub fn syncTheme(self: *Self, bg: u32, fg: u32, pal: *const [256]u32) void {
         self.theme = Theme.fromTerminal(bg, fg, pal);
         self.palette = pal.*;
+        self.term_bg = bg & 0xFFFFFF;
+        self.term_fg = fg & 0xFFFFFF;
     }
 
     pub fn syncConfig(self: *Self, comptime base: config_mod.Config, rc: *const config_parser.RuntimeConfig, mark_saved: bool) void {
@@ -972,6 +1032,7 @@ pub const Menu = struct {
         if (self.choice_glide_ms < 260.0) return false;
         if (self.choice_fx_active) return false;
         if (self.saved_flash_ms > 0) return false;
+        if (self.pal_t != self.palTarget()) return false;
         if (self.reset_armed_ms > 0) return false;
         for (self.tab_hover_t, 0..) |ht, i| {
             const target: f32 = if (self.hover_tab == @as(?u8, @intCast(i)) and @as(u8, @backingInt(self.active_tab)) != i) 1.0 else 0.0;
@@ -999,6 +1060,8 @@ pub const Menu = struct {
         self.anim_time_s = @mod(self.anim_time_s + dt * 0.001, 3600.0);
         if (self.saved_flash_ms > 0) self.saved_flash_ms = @max(0.0, self.saved_flash_ms - dt);
         if (self.reset_armed_ms > 0) self.reset_armed_ms = @max(0.0, self.reset_armed_ms - dt);
+
+        self.stepPalette(dt);
 
         if (self.fx_active) {
             self.fx_ms += dt;
@@ -1048,6 +1111,182 @@ pub const Menu = struct {
         self.hover_row = null;
         self.hover_sub = 0;
         self.text_edit = null;
+        self.pal_focus = null;
+    }
+
+    fn palTarget(self: *const Self) f32 {
+        return if (self.pal_open) 1.0 else 0.0;
+    }
+
+    fn stepPalette(self: *Self, dt: f32) void {
+        const want = self.palTarget();
+        if (self.pal_t == want) return;
+        const d = dt / PAL_MS;
+        self.pal_t = if (self.pal_open) @min(want, self.pal_t + d) else @max(want, self.pal_t - d);
+        // Follow the fold so the colors are always in view.
+        const sy = &self.scroll_y[@backingInt(Category.look)];
+        const max_s = self.maxScroll(.look);
+        sy.* = if (self.pal_open) max_s else @min(sy.*, max_s);
+    }
+
+    fn togglePalette(self: *Self) void {
+        self.pal_open = !self.pal_open;
+        self.pal_focus = null;
+    }
+
+    fn smooth(t: f32) f32 {
+        const x = std.math.clamp(t, 0.0, 1.0);
+        return x * x * (3.0 - 2.0 * x);
+    }
+
+    fn rowHeight(self: *const Self, def: SettingRowDef) i32 {
+        if (def.kind != .palette) return ROW_H;
+        const extra: f32 = @floatFromInt(PAL_EXTRA_H);
+        return ROW_H + @as(i32, @intFromFloat(@round(extra * smooth(self.pal_t))));
+    }
+
+    fn rowsHeight(self: *const Self, cat: Category) i32 {
+        var h: i32 = 0;
+        for (categoryRows(cat)) |def| h += self.rowHeight(def);
+        return h;
+    }
+
+    fn maxScroll(self: *const Self, cat: Category) i32 {
+        return @max(0, self.rowsHeight(cat) - BODY_H + 14);
+    }
+
+    /// The control the folded dots sit in.
+    fn palStripBox(right_x: i32, ry: i32) Box {
+        return .{ .x = right_x - 104, .y = ry + @divTrunc(ROW_H - 28, 2), .w = 104, .h = 28 };
+    }
+
+    fn palDotBox(right_x: i32, ry: i32, i: usize) Box {
+        const strip = palStripBox(right_x, ry);
+        const col: i32 = @intCast(i % 8);
+        const row: i32 = @intCast(i / 8);
+        return .{ .x = strip.x + 9 + col * 11, .y = strip.y + 4 + row * 11, .w = 8, .h = 8 };
+    }
+
+    fn palSwatchBox(card: Box, ry: i32, i: usize) Box {
+        const col: i32 = @intCast(i % 8);
+        const row: i32 = @intCast(i / 8);
+        const left = card.x + 20;
+        const avail = card.w - 20 - CARD_RIGHT_PAD - PAL_GAP * 7;
+        // Edges from the full width, so rounding never leaves the grid short.
+        const x0 = @divTrunc(avail * col, 8);
+        const x1 = @divTrunc(avail * (col + 1), 8);
+        return .{
+            .x = left + x0 + col * PAL_GAP,
+            .y = ry + ROW_H + PAL_TOP + row * (PAL_SWATCH_H + PAL_GAP),
+            .w = x1 - x0,
+            .h = PAL_SWATCH_H,
+        };
+    }
+
+    fn palSampleBox(card: Box, ry: i32) Box {
+        return .{ .x = card.x + 20, .y = ry + ROW_H + PAL_TOP + PAL_GRID_H + 10, .w = card.w - 20 - CARD_RIGHT_PAD, .h = PAL_SAMPLE_H };
+    }
+
+    /// Where swatch `i` is right now, and how far along it is. The columns
+    /// leave one after another, so the row unfolds as a wave.
+    fn palSwatchNow(self: *const Self, card: Box, right_x: i32, ry: i32, i: usize) struct { x: f32, y: f32, w: f32, h: f32, t: f32 } {
+        const lag = 0.35 * @as(f32, @floatFromInt(7 - i % 8)) / 7.0;
+        const t = smooth((self.pal_t * 1.35) - lag);
+        const a = palDotBox(right_x, ry, i);
+        const b = palSwatchBox(card, ry, i);
+        return .{
+            .x = lerp(@floatFromInt(a.x), @floatFromInt(b.x), t),
+            .y = lerp(@floatFromInt(a.y), @floatFromInt(b.y), t),
+            .w = lerp(@floatFromInt(a.w), @floatFromInt(b.w), t),
+            .h = lerp(@floatFromInt(a.h), @floatFromInt(b.h), t),
+            .t = t,
+        };
+    }
+
+    fn palHit(self: *const Self, card: Box, ry: i32, bx: i32, by: i32) ?u8 {
+        if (!self.pal_open) return null;
+        for (0..16) |i| if (pointIn(palSwatchBox(card, ry, i), bx, by)) return @intCast(i);
+        return null;
+    }
+
+    /// Swatch the row is talking about: the hovered one, else the focused one.
+    fn palHot(self: *const Self) ?u8 {
+        if (!self.pal_open) return null;
+        if (self.active_cat == .look and self.hover_sub >= PAL_SUB) return self.hover_sub - PAL_SUB;
+        return self.pal_focus;
+    }
+
+    /// A running theme (OSC 4) has recolored the terminal away from the config.
+    fn palThemed(self: *const Self) bool {
+        for (self.snap.ansi, self.palette[0..16]) |want, live| {
+            if ((want ^ live) & 0xFFFFFF != 0) return true;
+        }
+        return false;
+    }
+
+    fn rowDesc(self: *const Self, def: SettingRowDef, buf: *[64]u8) []const u8 {
+        if (def.kind != .palette or !self.pal_open) return def.desc;
+        if (self.palHot()) |i| {
+            return std.mem.print(buf, "{s} · #{x:0>6}", .{ ANSI_NAMES[i], self.palette[i] & 0xFFFFFF }) catch def.desc;
+        }
+        return if (self.palThemed()) "Set by your theme, it may undo edits" else def.desc;
+    }
+
+    /// Arrows walk the swatch grid. Null hands the key to the normal menu.
+    fn onPaletteKey(self: *Self, sym: u32) ?MenuAction {
+        if (self.active_tab != .settings or self.active_cat != .look or !self.pal_open) return null;
+        const down = sym == 0xff54 or sym == 'j';
+        const cur = self.pal_focus orelse {
+            if (!down or categoryRows(.look)[self.focus_row].kind != .palette) return null;
+            self.pal_focus = 0;
+            self.ensureFocusVisible();
+            return .redraw;
+        };
+        const col = cur % 8;
+        switch (sym) {
+            0xff1b => self.pal_focus = null,
+            0xff51, 'h' => self.pal_focus = cur - col + (col + 7) % 8,
+            0xff53, 'l' => self.pal_focus = cur - col + (col + 1) % 8,
+            0xff52, 'k' => self.pal_focus = if (cur < 8) null else cur - 8,
+            0xff54, 'j' => {
+                if (cur < 8) {
+                    self.pal_focus = cur + 8;
+                } else {
+                    self.pal_focus = null;
+                    return null;
+                }
+            },
+            0xff0d, 0xff8d, ' ' => self.openAnsiPicker(cur),
+            else => {
+                self.pal_focus = null;
+                return null;
+            },
+        }
+        return .redraw;
+    }
+
+    fn openAnsiPicker(self: *Self, i: u8) void {
+        self.pal_focus = i;
+        self.openColorPickerModal(.palette);
+        const cp = &self.color_picker.?;
+        cp.ansi = i;
+        cp.setHex(self.palette[i]);
+    }
+
+    fn pickerTitle(cp: *const ColorPickerState) []const u8 {
+        return if (cp.ansi) |i| ANSI_NAMES[i] else humanSettingTitle(cp.target_id);
+    }
+
+    fn pickerKey(cp: *const ColorPickerState) []const u8 {
+        return if (cp.ansi) |i| ANSI_KEYS[i] else configKey(cp.target_id);
+    }
+
+    fn pickerValue(self: *const Self, cp: *const ColorPickerState) u32 {
+        return if (cp.ansi) |i| self.palette[i] else self.colorValue(cp.target_id);
+    }
+
+    fn pickerDefault(cp: *const ColorPickerState) u32 {
+        return if (cp.ansi) |i| config_mod.full.ansi[i] else defaultColorFor(cp.target_id);
     }
 
     fn triggerSwitchAnim(self: *Self, id: SettingId, rx: f32, ry: f32) void {
@@ -1113,6 +1352,7 @@ pub const Menu = struct {
             .col_cursor => "cursor-color",
             .col_cursor_text => "cursor-text-color",
             .col_link => "link-color",
+            .palette => "palette",
             .cursor_style => "cursor-style",
             .cursor_blink => "cursor-blink",
             .cursor_thickness => "cursor-thickness",
@@ -1521,19 +1761,22 @@ pub const Menu = struct {
     fn openColorPickerModal(self: *Self, id: SettingId) void {
         self.text_edit = null;
         var cp = ColorPickerState{ .target_id = id };
-        const val = self.colorValue(id);
-        const s = std.fmt.bufPrint(&cp.hex_buf, "#{x:0>6}", .{val & 0xFFFFFF}) catch "#000000";
-        cp.hex_len = s.len;
+        cp.setHex(self.colorValue(id));
         self.color_picker = cp;
     }
 
     fn commitColorPicker(self: *Self, c: u32) MenuAction {
         const cp = self.color_picker orelse return .none;
-        self.setColorValue(cp.target_id, c);
+        if (cp.ansi) |i| {
+            self.palette[i] = c & 0xFFFFFF;
+            self.snap.ansi[i] = c & 0xFFFFFF;
+        } else {
+            self.setColorValue(cp.target_id, c);
+        }
         var hbuf: [16]u8 = undefined;
         const hs = std.fmt.bufPrint(&hbuf, "#{x:0>6}", .{c & 0xFFFFFF}) catch return .none;
         self.color_picker = null;
-        return .{ .write_config = ConfigWrite.init(configKey(cp.target_id), hs) };
+        return .{ .write_config = ConfigWrite.init(pickerKey(&cp), hs) };
     }
 
     pub fn wantsTextInput(self: *const Self) bool {
@@ -1761,6 +2004,7 @@ pub const Menu = struct {
         }
 
         // 5. Main Overlay navigation.
+        if (self.onPaletteKey(sym)) |act| return act;
         if (sym == K_ESC) return .close;
         if (sym == K_LEFT or (shift and sym == K_TAB) or sym == K_ISO_TAB) {
             const cur: u8 = @backingInt(self.active_tab);
@@ -1816,10 +2060,9 @@ pub const Menu = struct {
 
     fn ensureFocusVisible(self: *Self) void {
         const ci: usize = @backingInt(self.active_cat);
-        const rows = categoryRows(self.active_cat);
-        const max_scroll = @max(0, @as(i32, @intCast(rows.len)) * ROW_H - BODY_H + 14);
+        const max_scroll = self.maxScroll(self.active_cat);
         const row_top = @as(i32, @intCast(self.focus_row)) * ROW_H;
-        const row_bot = row_top + ROW_H;
+        const row_bot = row_top + self.rowHeight(categoryRows(self.active_cat)[self.focus_row]);
         if (row_top < self.scroll_y[ci]) self.scroll_y[ci] = row_top;
         if (row_bot > self.scroll_y[ci] + BODY_H - 12) self.scroll_y[ci] = @min(max_scroll, row_bot - (BODY_H - 12));
     }
@@ -1839,6 +2082,10 @@ pub const Menu = struct {
             },
             .color => blk: {
                 self.openColorPickerModal(def.id);
+                break :blk .redraw;
+            },
+            .palette => blk: {
+                self.togglePalette();
                 break :blk .redraw;
             },
             .text => blk: {
@@ -1886,8 +2133,7 @@ pub const Menu = struct {
             const lay = self.computeLayout(win_w, win_h);
             if (pointIn(lay.body, bx, by)) {
                 const ci: usize = @backingInt(self.active_cat);
-                const rows = categoryRows(self.active_cat);
-                const max_s = @max(0, @as(i32, @intCast(rows.len)) * ROW_H - BODY_H + 14);
+                const max_s = self.maxScroll(self.active_cat);
                 const next = std.math.clamp(self.scroll_y[ci] + delta_px, 0, max_s);
                 if (next != self.scroll_y[ci]) {
                     self.scroll_y[ci] = next;
@@ -2006,7 +2252,7 @@ pub const Menu = struct {
                 const right_x = lay.card.x + lay.card.w - CARD_RIGHT_PAD;
                 for (rows, 0..) |def, ri| {
                     const ry = lay.body.y + 6 + @as(i32, @intCast(ri)) * ROW_H - self.scroll_y[ci];
-                    const rbox = Box{ .x = lay.body.x, .y = ry, .w = lay.body.w, .h = ROW_H };
+                    const rbox = Box{ .x = lay.body.x, .y = ry, .w = lay.body.w, .h = self.rowHeight(def) };
                     if (pointIn(rbox, bx, by)) {
                         new_hr = ri;
                         switch (def.kind) {
@@ -2027,6 +2273,9 @@ pub const Menu = struct {
                                         break;
                                     }
                                 }
+                            },
+                            .palette => if (self.palHit(lay.card, ry, bx, by)) |i| {
+                                new_sub = PAL_SUB + i;
                             },
                             else => {},
                         }
@@ -2142,7 +2391,7 @@ pub const Menu = struct {
                 }
             }
             if (pointIn(cg.reset_btn, bx, by)) {
-                return self.commitColorPicker(defaultColorFor(cp.target_id));
+                return self.commitColorPicker(pickerDefault(cp));
             }
             if (pointIn(cg.cancel_btn, bx, by)) {
                 self.color_picker = null;
@@ -2176,6 +2425,7 @@ pub const Menu = struct {
                     self.active_cat = @fromBackingInt(@intCast(i));
                     self.focus_row = 0;
                     self.text_edit = null;
+                    self.pal_focus = null;
                     return .redraw;
                 }
             }
@@ -2185,10 +2435,11 @@ pub const Menu = struct {
                 const right_x = lay.card.x + lay.card.w - CARD_RIGHT_PAD;
                 for (rows, 0..) |def, ri| {
                     const ry = lay.body.y + 6 + @as(i32, @intCast(ri)) * ROW_H - self.scroll_y[ci];
-                    const rbox = Box{ .x = lay.body.x, .y = ry, .w = lay.body.w, .h = ROW_H };
+                    const rbox = Box{ .x = lay.body.x, .y = ry, .w = lay.body.w, .h = self.rowHeight(def) };
                     if (!pointIn(rbox, bx, by)) continue;
 
                     self.focus_row = ri;
+                    self.pal_focus = null;
                     switch (def.kind) {
                         .toggle => {
                             const sw = Box{ .x = right_x - 54, .y = ry + @divTrunc(ROW_H - 30, 2), .w = 54, .h = 30 };
@@ -2230,6 +2481,14 @@ pub const Menu = struct {
                         },
                         .color => {
                             self.openColorPickerModal(def.id);
+                            return .redraw;
+                        },
+                        .palette => {
+                            if (self.palHit(lay.card, ry, bx, by)) |i| {
+                                self.openAnsiPicker(i);
+                            } else if (by < ry + ROW_H) {
+                                self.togglePalette();
+                            }
                             return .redraw;
                         },
                         .text => {
@@ -3544,7 +3803,7 @@ pub const Menu = struct {
 
         for (rows, 0..) |def, ri| {
             const ry = lay.body.y + 6 + @as(i32, @intCast(ri)) * ROW_H - scroll_px + y_off_i;
-            if (ry + ROW_H < lay.body.y + y_off_i or ry >= lay.body.y + lay.body.h + y_off_i) continue;
+            if (ry + self.rowHeight(def) < lay.body.y + y_off_i or ry >= lay.body.y + lay.body.h + y_off_i) continue;
 
             const is_hov = self.hover_row == @as(?usize, ri);
             const is_foc = self.focus_row == ri;
@@ -3581,7 +3840,7 @@ pub const Menu = struct {
                 .stepper => 136,
                 .choice => self.choiceGroupLayout(def.id, right_x, ry).tray.w + 16,
                 .editor_picker => 168,
-                .color => 116,
+                .color, .palette => 116,
                 .text => 176,
             };
             const text_x = lay.card.x + 20;
@@ -3613,7 +3872,9 @@ pub const Menu = struct {
                     try appendTextGpu(gpa, instances, glyphs, body_vis, nw_lbl, bx + @divTrunc(bw - nlw, 2), centerTextY(by, bh, glyphs.ascent), th.muted_fg, .regular, atlas_size, ga);
                 }
             }
-            try appendTextBoundGpu(gpa, instances, glyphs, body_vis, def.desc, text_x, ry + 35, text_max_w, th.muted_fg, .regular, atlas_size, ga);
+            var dbuf: [64]u8 = undefined;
+            const desc = self.rowDesc(def, &dbuf);
+            try appendTextBoundGpu(gpa, instances, glyphs, body_vis, desc, text_x, ry + 35, text_max_w, th.muted_fg, .regular, atlas_size, ga);
 
             switch (def.kind) {
                 .toggle => {
@@ -3756,6 +4017,7 @@ pub const Menu = struct {
                     const hs = std.fmt.bufPrint(&hbuf, "#{x:0>6}", .{col & 0xFFFFFF}) catch "#000000";
                     try appendTextGpu(gpa, instances, glyphs, body_vis, hs, bx + 30, centerTextY(by, 28, glyphs.ascent), th.tab_fg, .regular, atlas_size, ga);
                 },
+                .palette => try self.appendPaletteGpu(gpa, instances, lay.card, body_vis, right_x, ry, is_hov, atlas_size, glyphs, ga),
                 .text => {
                     const editing = if (self.text_edit) |te| te.target_id == def.id else false;
                     const s: []const u8 = if (self.text_edit) |*te| (if (te.target_id == def.id) te.buf[0..te.len] else "") else (if (def.id == .font_family) self.snap.fontFamily() else self.snap.shellCmd());
@@ -3788,7 +4050,7 @@ pub const Menu = struct {
         }
 
         // Crisp 4px Bayer-minimal scrollbar thumb when category overflows viewport.
-        const tot_h: i32 = @as(i32, @intCast(rows.len)) * ROW_H + 12;
+        const tot_h: i32 = self.rowsHeight(self.active_cat) + 12;
         if (tot_h > BODY_H) {
             const track_h = BODY_H - 16;
             const thumb_h = @max(28, @divTrunc(track_h * BODY_H, tot_h));
@@ -3806,6 +4068,118 @@ pub const Menu = struct {
                 .uv = .{ 0, 0, 0, 0 },
             });
         }
+    }
+
+    fn appendPaletteGpu(
+        self: *const Self,
+        gpa: std.mem.Allocator,
+        instances: *std.ArrayList(gl_mod.Instance),
+        card: Box,
+        vis: [4]f32,
+        right_x: i32,
+        ry: i32,
+        is_hov: bool,
+        atlas_size: u16,
+        glyphs: gl_mod.GlyphLookupCtx,
+        ga: f32,
+    ) !void {
+        const th = self.theme;
+        const e = smooth(self.pal_t);
+        const strip = palStripBox(right_x, ry);
+        const strip_hov = is_hov and self.hover_sub == 0;
+        try appendRoundGpu(gpa, instances, vis, strip, 8, if (strip_hov) th.tile_hover else th.tile_bg, if (strip_hov) .{ .rgb = th.accent, .op = 190 } else null, ga);
+        if (e > 0.5) {
+            const lbl = "Hide";
+            const lx = strip.x + @divTrunc(strip.w - textWidthPx(lbl, glyphs.cell_w), 2);
+            try appendTextGpu(gpa, instances, glyphs, vis, lbl, lx, centerTextY(strip.y, strip.h, glyphs.ascent), th.tab_fg, .regular, atlas_size, ga * (e * 2.0 - 1.0));
+        }
+
+        const hot = self.palHot();
+        for (0..16) |i| {
+            const col = self.palette[i] & 0xFFFFFF;
+            const s = self.palSwatchNow(card, right_x, ry, i);
+            const rect = [4]f32{ @round(s.x), @round(s.y), @round(s.w), @round(s.h) };
+            const radius = lerp(2.0, 8.0, s.t);
+            if (hot == @as(?u8, @intCast(i))) {
+                try instances.append(gpa, .{
+                    .rect = .{ rect[0] - 3.0, rect[1] - 3.0, rect[2] + 6.0, rect[3] + 6.0 },
+                    .mask = @splat(0),
+                    .vis = vis,
+                    .c0 = @splat(0),
+                    .c1 = gl_mod.Renderer.rgba(th.accent_hi, 235),
+                    .p0 = .{ radius + 3.0, -1.0, 0, 0 },
+                    .p1 = @splat(0),
+                    .flags = .{ 0, 0, 0, ga * s.t },
+                    .uv = @splat(0),
+                });
+            }
+            // The edge keeps near-black swatches visible on the dark card.
+            try instances.append(gpa, .{
+                .rect = rect,
+                .mask = @splat(0),
+                .vis = vis,
+                .c0 = gl_mod.Renderer.rgba(col, 255),
+                .c1 = gl_mod.Renderer.rgba(Theme.mixRgb(col, 0xFFFFFF, 34), 255),
+                .p0 = .{ radius, -1.0, 0, 0 },
+                .p1 = @splat(0),
+                .flags = .{ 0, 0, 0, ga },
+                .uv = @splat(0),
+            });
+            if (s.t > 0.6) {
+                // Dithered foot, like the menu's buttons. Only the lowest
+                // cells, so the swatch still reads as its true color.
+                try instances.append(gpa, .{
+                    .rect = .{ rect[0], rect[1] + rect[3] - 10.0, rect[2], 10.0 },
+                    .mask = rect,
+                    .vis = vis,
+                    .c0 = @splat(0),
+                    .c1 = gl_mod.Renderer.rgba(Theme.mixRgb(col, 0x000000, 90), 255),
+                    .p0 = .{ 0, radius, 2.0, 1.0 },
+                    .p1 = @splat(0),
+                    .flags = .{ 1, 0, 0, ga * (s.t - 0.6) / 0.4 },
+                    .uv = @splat(0),
+                });
+            }
+        }
+
+        const sample_a = std.math.clamp((self.pal_t - 0.6) / 0.4, 0.0, 1.0);
+        if (sample_a <= 0) return;
+        const sb = palSampleBox(card, ry);
+        try appendRoundGpu(gpa, instances, vis, sb, 8, self.term_bg, .{ .rgb = th.card_border, .op = 150 }, ga * sample_a);
+        const ty = centerTextY(sb.y, sb.h, glyphs.ascent);
+        var x = sb.x + 12;
+        for (PAL_SAMPLE) |seg| {
+            const w = textWidthPx(seg.text, glyphs.cell_w);
+            if (x + w > sb.x + sb.w - 10) break;
+            const rgb = if (seg.ansi) |i| self.palette[i] & 0xFFFFFF else self.term_fg;
+            // Hovering a color dims the words that don't use it.
+            const lit = hot == null or seg.ansi == hot;
+            try appendTextGpu(gpa, instances, glyphs, vis, seg.text, x, ty, rgb, .regular, atlas_size, ga * sample_a * @as(f32, if (lit) 1.0 else 0.4));
+            x += w + glyphs.cell_w;
+        }
+    }
+
+    fn appendRoundGpu(
+        gpa: std.mem.Allocator,
+        instances: *std.ArrayList(gl_mod.Instance),
+        vis: [4]f32,
+        b: Box,
+        radius: f32,
+        rgb: u32,
+        border: ?struct { rgb: u32, op: u8 },
+        ga: f32,
+    ) !void {
+        try instances.append(gpa, .{
+            .rect = .{ @floatFromInt(b.x), @floatFromInt(b.y), @floatFromInt(b.w), @floatFromInt(b.h) },
+            .mask = @splat(0),
+            .vis = vis,
+            .c0 = gl_mod.Renderer.rgba(rgb, 255),
+            .c1 = if (border) |bd| gl_mod.Renderer.rgba(bd.rgb, bd.op) else @splat(0),
+            .p0 = .{ radius, -1.0, 0, 0 },
+            .p1 = @splat(0),
+            .flags = .{ 0, 0, 0, ga },
+            .uv = @splat(0),
+        });
     }
 
     fn appendHelpCardGpu(
@@ -4495,12 +4869,12 @@ pub const Menu = struct {
         });
 
         try appendTextGpu(gpa, instances, glyphs, m_vis, "Theme color", modal.x + 18, modal.y + 42 + y_off, th.tab_fg, .regular, atlas_size, ga);
-        try appendTextBoundGpu(gpa, instances, glyphs, m_vis, humanSettingTitle(cp.target_id), modal.x + 18, modal.y + 62 + y_off, modal.w - 36, th.hero_word, .bold, atlas_size, ga);
-        try appendTextBoundGpu(gpa, instances, glyphs, m_vis, configKey(cp.target_id), modal.x + 18, modal.y + 83 + y_off, modal.w - 36, th.muted_fg, .regular, atlas_size, ga);
+        try appendTextBoundGpu(gpa, instances, glyphs, m_vis, pickerTitle(cp), modal.x + 18, modal.y + 62 + y_off, modal.w - 36, th.hero_word, .bold, atlas_size, ga);
+        try appendTextBoundGpu(gpa, instances, glyphs, m_vis, pickerKey(cp), modal.x + 18, modal.y + 83 + y_off, modal.w - 36, th.muted_fg, .regular, atlas_size, ga);
 
         const hex_s = cp.hex_buf[0..cp.hex_len];
         const parsed_col = config_parser.parseColor(hex_s);
-        const cur_col = parsed_col orelse self.colorValue(cp.target_id);
+        const cur_col = parsed_col orelse self.pickerValue(cp);
         const sw_prev = Box{ .x = cg.swatch_preview.x, .y = cg.swatch_preview.y + y_off, .w = cg.swatch_preview.w, .h = cg.swatch_preview.h };
         const hex_b = Box{ .x = cg.hex_box.x, .y = cg.hex_box.y + y_off, .w = cg.hex_box.w, .h = cg.hex_box.h };
 
@@ -4676,13 +5050,15 @@ pub const Menu = struct {
                     .stepper => 136,
                     .choice => self.choiceGroupLayout(def.id, right_x, ry).tray.w + 16,
                     .editor_picker => 168,
-                    .color => 116,
+                    .color, .palette => 116,
                     .text => 176,
                 };
                 const text_max_w = @max(60, (right_x - ctrl_w) - (lay.card.x + 20));
+                var dbuf: [64]u8 = undefined;
                 blitTextBoundCpu(buf, W, H, atlas, glyphs, def.title, lay.card.x + 20, ry + 10, text_max_w, th.title_fg, .bold);
-                blitTextBoundCpu(buf, W, H, atlas, glyphs, def.desc, lay.card.x + 20, ry + 35, text_max_w, th.muted_fg, .regular);
+                blitTextBoundCpu(buf, W, H, atlas, glyphs, self.rowDesc(def, &dbuf), lay.card.x + 20, ry + 35, text_max_w, th.muted_fg, .regular);
                 switch (def.kind) {
+                    .palette => self.blitPaletteCpu(buf, W, H, atlas, glyphs, lay, right_x, ry),
                     .toggle => {
                         const sa = self.switchAnimFor(def.id);
                         software.drawSwitchPremult(buf, W, H, right_x - 54, ry + @divTrunc(ROW_H - 30, 2), 54, 30, 10, 2, th.accent, th.accent_hi, th.accent_lo, self.hover_row == @as(?usize, ri), self.boolValue(def.id), if (sa != null and sa.?.active) sa.?.elapsed_ms else 260.0);
@@ -4861,8 +5237,8 @@ pub const Menu = struct {
             software.fillRoundedRectPremult(buf, W, H, modal.x, modal.y, modal.w, modal.h, 16, th.card_bg, 252, th.card_border, 96, true, null);
             software.fillAuroraRectPremult(buf, W, H, modal.x + 1, modal.y + 1, modal.w - 2, 56, 15, th.accent, th.accent_hi, 2, self.anim_time_s, 0.88);
             blitTextCpu(buf, W, H, atlas, glyphs, "Theme color", modal.x + 18, modal.y + 42, th.tab_fg, .regular);
-            blitTextBoundCpu(buf, W, H, atlas, glyphs, humanSettingTitle(cp.target_id), modal.x + 18, modal.y + 62, modal.w - 36, th.hero_word, .bold);
-            const cur_col = config_parser.parseColor(cp.hex_buf[0..cp.hex_len]) orelse self.colorValue(cp.target_id);
+            blitTextBoundCpu(buf, W, H, atlas, glyphs, pickerTitle(cp), modal.x + 18, modal.y + 62, modal.w - 36, th.hero_word, .bold);
+            const cur_col = config_parser.parseColor(cp.hex_buf[0..cp.hex_len]) orelse self.pickerValue(cp);
             software.fillRoundedRectPremult(buf, W, H, cg.swatch_preview.x, cg.swatch_preview.y, cg.swatch_preview.w, cg.swatch_preview.h, 8, cur_col, 255, 0, 0, false, null);
             software.fillRoundedRectPremult(buf, W, H, cg.hex_box.x, cg.hex_box.y, cg.hex_box.w, cg.hex_box.h, 8, th.tile_bg, 255, th.accent, 155, false, null);
             blitTextCpu(buf, W, H, atlas, glyphs, cp.hex_buf[0..cp.hex_len], cg.hex_box.x + 12, centerTextY(cg.hex_box.y, cg.hex_box.h, glyphs.ascent), th.title_fg, .bold);
@@ -4879,6 +5255,39 @@ pub const Menu = struct {
         }
 
         dmg.add(0, 0, win_w, win_h);
+    }
+
+    fn blitPaletteCpu(self: *const Self, buf: []u32, W: u32, H: u32, atlas: *const atlas_mod.Atlas, glyphs: gl_mod.GlyphLookupCtx, lay: Layout, right_x: i32, ry: i32) void {
+        const th = self.theme;
+        const strip = palStripBox(right_x, ry);
+        software.fillRoundedRectPremult(buf, W, H, strip.x, strip.y, strip.w, strip.h, 8, th.tile_bg, 255, 0, 0, false, null);
+        if (self.pal_t > 0.75) {
+            blitTextCpu(buf, W, H, atlas, glyphs, "Hide", strip.x + @divTrunc(strip.w - textWidthPx("Hide", glyphs.cell_w), 2), centerTextY(strip.y, strip.h, glyphs.ascent), th.tab_fg, .regular);
+        }
+        // No clip rect here: skip what the card can't show in full.
+        const bottom = lay.body.y + lay.body.h;
+        const hot = self.palHot();
+        for (0..16) |i| {
+            const s = self.palSwatchNow(lay.card, right_x, ry, i);
+            const x: i32 = @intFromFloat(@round(s.x));
+            const y: i32 = @intFromFloat(@round(s.y));
+            const w: i32 = @intFromFloat(@round(s.w));
+            const h: i32 = @intFromFloat(@round(s.h));
+            if (y + h + 3 > bottom) continue;
+            const col = self.palette[i] & 0xFFFFFF;
+            const edge = if (hot == @as(?u8, @intCast(i))) th.accent_hi else Theme.mixRgb(col, 0xFFFFFF, 34);
+            software.fillRoundedRectPremult(buf, W, H, x, y, w, h, @intFromFloat(@round(lerp(2.0, 8.0, s.t))), col, 255, edge, 255, false, null);
+        }
+        const sb = palSampleBox(lay.card, ry);
+        if (self.pal_t < 1.0 or sb.y + sb.h > bottom) return;
+        software.fillRoundedRectPremult(buf, W, H, sb.x, sb.y, sb.w, sb.h, 8, self.term_bg, 255, th.card_border, 150, false, null);
+        var x = sb.x + 12;
+        for (PAL_SAMPLE) |seg| {
+            const w = textWidthPx(seg.text, glyphs.cell_w);
+            if (x + w > sb.x + sb.w - 10) break;
+            blitTextCpu(buf, W, H, atlas, glyphs, seg.text, x, centerTextY(sb.y, sb.h, glyphs.ascent), if (seg.ansi) |i| self.palette[i] & 0xFFFFFF else self.term_fg, .regular);
+            x += w + glyphs.cell_w;
+        }
     }
 
     fn blitHeroCpu(buf: []u32, W: u32, H: u32, atlas: *const atlas_mod.Atlas, hg: ft_mod.HeroGlyph, dx: i32, dy: i32, rgb: u32) void {
@@ -5213,4 +5622,88 @@ test "font picker commit writes automatic, family and custom path" {
         else => return error.UnexpectedAction,
     }
     try std.testing.expectEqualStrings("/tmp/Fira Code.ttf", m.snap.fontFamily());
+}
+
+fn openTestPalette(m: *Menu) void {
+    m.openMenu(0);
+    m.armClock(0);
+    var pal: [256]u32 = @splat(0);
+    pal[0..16].* = config_mod.full.ansi;
+    m.syncTheme(0x0B0F11, 0xDCDCCC, &pal);
+    m.togglePalette();
+    stepTo(m, 2000);
+}
+
+test "palette row unfolds, scrolls into view and folds back" {
+    var m = Menu{};
+    const folded = m.maxScroll(.look);
+    openTestPalette(&m);
+    try std.testing.expectEqual(@as(f32, 1.0), m.pal_t);
+    try std.testing.expectEqual(folded + PAL_EXTRA_H, m.maxScroll(.look));
+    try std.testing.expectEqual(m.maxScroll(.look), m.scroll_y[0]);
+
+    const lay = m.computeLayout(1000, 800);
+    const ry = lay.body.y + 6 + @as(i32, LOOK_ROWS.len - 1) * ROW_H - m.scroll_y[0];
+    const last = Menu.palSwatchBox(lay.card, ry, 15);
+    try std.testing.expectEqual(lay.card.x + lay.card.w - CARD_RIGHT_PAD, last.x + last.w);
+    const sample = Menu.palSampleBox(lay.card, ry);
+    try std.testing.expect(sample.y + sample.h <= lay.body.y + lay.body.h);
+
+    m.togglePalette();
+    stepTo(&m, 4000);
+    try std.testing.expectEqual(@as(f32, 0.0), m.pal_t);
+    try std.testing.expectEqual(folded, m.scroll_y[0]);
+}
+
+test "clicking a swatch edits that color" {
+    const gpa = std.testing.allocator;
+    var m = Menu{};
+    openTestPalette(&m);
+    try std.testing.expect(!m.palThemed());
+    const lay = m.computeLayout(1000, 800);
+    const ry = lay.body.y + 6 + @as(i32, LOOK_ROWS.len - 1) * ROW_H - m.scroll_y[0];
+    const sw = Menu.palSwatchBox(lay.card, ry, 9);
+    _ = m.onPointerMove(sw.x + 4, sw.y + 4, 1000, 800);
+    try std.testing.expectEqual(@as(?u8, 9), m.palHot());
+    _ = m.onPointerButton(gpa, sw.x + 4, sw.y + 4, true, 1000, 800);
+    try std.testing.expectEqualStrings("Bright Red", Menu.pickerTitle(&m.color_picker.?));
+    try std.testing.expectEqualStrings("#dca3a3", m.color_picker.?.hex_buf[0..m.color_picker.?.hex_len]);
+
+    const act = m.commitColorPicker(0x123456);
+    try std.testing.expectEqualStrings("bright1", act.write_config.key);
+    try std.testing.expectEqualStrings("#123456", act.write_config.value());
+    try std.testing.expectEqual(@as(u32, 0x123456), m.palette[9]);
+
+    // A theme recoloring the terminal over OSC 4 is noticed.
+    m.palette[4] = 0x010203;
+    try std.testing.expect(m.palThemed());
+}
+
+test "arrow keys walk the swatch grid" {
+    const gpa = std.testing.allocator;
+    const K_LEFT = 0xff51;
+    const K_UP = 0xff52;
+    const K_DOWN = 0xff54;
+    var m = Menu{};
+    openTestPalette(&m);
+    m.focus_row = LOOK_ROWS.len - 1;
+    _ = m.onKey(gpa, K_DOWN, false, 1000, 800);
+    try std.testing.expectEqual(@as(?u8, 0), m.pal_focus);
+    _ = m.onKey(gpa, K_LEFT, false, 1000, 800);
+    try std.testing.expectEqual(@as(?u8, 7), m.pal_focus);
+    try std.testing.expectEqual(Tab.settings, m.active_tab);
+    _ = m.onKey(gpa, K_DOWN, false, 1000, 800);
+    try std.testing.expectEqual(@as(?u8, 15), m.pal_focus);
+    _ = m.onKey(gpa, 0xff0d, false, 1000, 800);
+    try std.testing.expectEqual(@as(?u8, 15), m.color_picker.?.ansi);
+    _ = m.onKey(gpa, 0xff1b, false, 1000, 800);
+    try std.testing.expect(m.color_picker == null);
+    _ = m.onKey(gpa, K_UP, false, 1000, 800);
+    _ = m.onKey(gpa, K_UP, false, 1000, 800);
+    try std.testing.expectEqual(@as(?u8, null), m.pal_focus);
+    // Leaving through the bottom wraps to the first row.
+    _ = m.onKey(gpa, K_DOWN, false, 1000, 800);
+    _ = m.onKey(gpa, K_DOWN, false, 1000, 800);
+    _ = m.onKey(gpa, K_DOWN, false, 1000, 800);
+    try std.testing.expectEqual(@as(usize, 0), m.focus_row);
 }

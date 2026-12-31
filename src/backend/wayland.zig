@@ -152,6 +152,7 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io) !void {
 const config_mod = @import("../config.zig");
 const config_loader = @import("../config/loader.zig");
 const config_writer = @import("../config/writer.zig");
+const config_parser = @import("../config/parser.zig");
 const cli_mod = @import("../cli.zig");
 const context_mod = @import("../context.zig");
 const pty_mod = @import("../pty.zig");
@@ -2727,6 +2728,14 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     } else if (std.mem.eql(u8, cw.key, "cursor-text-color")) {
                         self.ctx.setBaseCursorText(self.menu.snap.cursor_text_color);
                         self.ctx.grid.markAllDirty();
+                    } else if (config_parser.paletteKeyIndex(cw.key)) |idx| {
+                        // Applied here too: the reload skips unchanged keys, so
+                        // re-picking the configured color over an OSC 4 theme
+                        // would do nothing.
+                        for (self.tabs.items.items) |s| {
+                            s.ctx.setBasePalette(idx, self.menu.palette[idx]);
+                            s.ctx.grid.markAllDirty();
+                        }
                     }
                     config_writer.applyEdits(self.gpa, &.{.{ .key = cw.key, .value = cw.value() }}) catch {};
                     if (self.config_fd < 0) self.reloadConfig();

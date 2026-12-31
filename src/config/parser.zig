@@ -170,7 +170,7 @@ fn trimQuotes(val: []const u8) []const u8 {
 /// other terminals use: `regular0`..`regular7` / `bright0`..`bright7`
 /// (foot) and `color0`..`color255` (kitty). Case-insensitive like every
 /// other key; the number must be plain decimal.
-fn paletteKeyIndex(key: []const u8) ?u8 {
+pub fn paletteKeyIndex(key: []const u8) ?u8 {
     const families = [_]struct { prefix: []const u8, base: u16, count: u16 }{
         .{ .prefix = "regular", .base = 0, .count = 8 },
         .{ .prefix = "bright", .base = 8, .count = 8 },
@@ -195,6 +195,16 @@ fn parseDecimal(s: []const u8) ?u16 {
         n = n * 10 + (ch - '0');
     }
     return n;
+}
+
+/// Palette index a config line sets, in any supported spelling. `val` is
+/// everything after the line's first `=`.
+pub fn paletteLineIndex(key: []const u8, val: []const u8) ?u8 {
+    if (std.ascii.eqlIgnoreCase(key, "palette")) {
+        const e = parsePaletteEntry(std.mem.trim(u8, val, " \t")) orelse return null;
+        return e.idx;
+    }
+    return paletteKeyIndex(key);
 }
 
 /// Ghostty form: `palette = N=#rrggbb` (value is everything after the
