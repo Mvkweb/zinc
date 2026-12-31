@@ -2905,7 +2905,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
         fn postActivate(self: *Self) void {
             const s = self.activeSurface();
             self.sync_frame_deadline_ms = 0;
-            s.ctx.endSyncOutput();
             s.activity = false;
             s.ctx.onCwdChange(cwdChanged, null);
             self.clearHover();
@@ -4933,14 +4932,18 @@ pub fn App(comptime cfg: config_mod.Config) type {
             if (!self.needs_render or !self.configured or self.delayed_render.delayed) return null;
             if (self.pending_configure_serial != null and !self.is_resizing) return 0;
             if (self.frame_pending) return null;
-            if (self.pending_resize != null or self.ctx.sync_output_deadline_ms == 0) return 0;
+            if (self.pending_resize != null or (cfg.indium and self.menu.open) or self.ctx.sync_output_deadline_ms == 0) return 0;
             if (self.sync_frame_deadline_ms == 0) self.sync_frame_deadline_ms = self.ctx.sync_output_deadline_ms;
             return @intCast(@max(0, self.sync_frame_deadline_ms - context_mod.nowMs()));
         }
 
-        fn present(self: *Self) void {
+        fn finishSyncOnPresent(self: *Self) void {
             self.sync_frame_deadline_ms = 0;
-            self.ctx.endSyncOutput();
+            if (self.ctx.syncOutputWaitMs() == 0) self.ctx.endSyncOutput();
+        }
+
+        fn present(self: *Self) void {
+            self.finishSyncOnPresent();
             self.disarmDelayedRender();
             if (self.pending_resize) |p| {
                 self.pending_resize = null;
@@ -5353,6 +5356,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 var closed_n: usize = 0;
                 var saw_pty_data = false;
                 var hit_drain_cap = false;
+                const active_prev_sync = self.ctx.sync_output_deadline_ms != 0;
                 for (self.tabs.items.items, 0..) |s, i| {
                     const rev = fds.items[tab_base + i].revents;
                     if ((rev & linux.POLL.OUT) != 0) flushSurfaceOut(s);
@@ -5437,8 +5441,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
                 // Coalesce the active tab's render bursts (upstream delayed
                 // render): arm a short delay while streaming, force a frame
                 // when the deadline expired or the drain cap was hit.
+                // Synchronized output (mode 2026) already owns frame
+                // coalescing: skip delayed_render while active and disarm on
+                // exit so the completed frame presents right away.
                 if (saw_pty_data and self.render_delay_fd >= 0) {
-                    if (render_due or hit_drain_cap) {
+                    if (render_due or hit_drain_cap or active_prev_sync or self.ctx.sync_output_deadline_ms != 0) {
                         self.disarmDelayedRender();
                     } else if (self.delayed_render.onPtyData(context_mod.nowNs())) |wait_ns| {
                         self.renderDelayArm(wait_ns);
@@ -9389,6 +9396,25 @@ test "synchronized output bounds the wait for a frame" {
     try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
     app.is_resizing = true;
     try std.testing.expectEqual(@as(?i32, null), app.renderWaitMs());
+
+    // Forced present (configure, resize, or open menu) must not clear an
+    // active mode 2026 block; only an expired deadline clears it.
+    app.frame_pending = false;
+    app.is_resizing = false;
+    app.pending_configure_serial = null;
+    app.menu.open = true;
+    try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
+    app.finishSyncOnPresent();
+    try std.testing.expect(s.ctx.syncOutputWaitMs() > 0);
+    app.menu.open = false;
+    try std.testing.expect(app.renderWaitMs().? > 0);
+
+    // Once the mode 2026 timeout actually expires, present clears it.
+    s.ctx.sync_output_deadline_ms = context_mod.nowMs() - 1;
+    app.sync_frame_deadline_ms = s.ctx.sync_output_deadline_ms;
+    try std.testing.expectEqual(@as(?i32, 0), app.renderWaitMs());
+    app.finishSyncOnPresent();
+    try std.testing.expectEqual(@as(i64, 0), s.ctx.sync_output_deadline_ms);
 }
 
 test "delayed render coalesces burst within upper bound" {

@@ -1087,7 +1087,7 @@ pub fn Context(comptime cfg: config_mod.Config) type {
                 if (act) |a| self.apply(a);
                 if (answer and b == 'p' and st == .csi_param) {
                     const pending = data[query_start..i];
-                    const start = std.mem.lastIndexOfScalar(u8, pending, 0x1B) orelse 0;
+                    const start = std.mem.findScalarLast(u8, pending, 0x1B) orelse 0;
                     if (start != 0) self.answerQueries(pending[0..start]);
                     self.answerQueries(pending[start..]);
                     query_start = i;
@@ -1895,9 +1895,9 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             if (replied) {
                 self.q_overlap_len = 0;
                 const end = win.len - @as(usize, @intFromBool(win[win.len - 1] == 0x1B));
-                if (std.mem.lastIndexOfScalar(u8, win[0..end], 0x1B)) |pos| {
+                if (std.mem.findScalarLast(u8, win[0..end], 0x1B)) |pos| {
                     const tail = win[pos..];
-                    if (std.mem.startsWith(u8, tail, "\x1bP$q") and std.mem.indexOf(u8, tail, "\x1b\\") == null) {
+                    if (std.mem.startsWith(u8, tail, "\x1bP$q") and std.mem.find(u8, tail, "\x1b\\") == null) {
                         self.pushOverlap(tail);
                         return;
                     }
