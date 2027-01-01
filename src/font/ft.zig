@@ -1400,6 +1400,27 @@ pub const Face = struct {
         return out;
     }
 
+    /// Unicode Private Use Areas (BMP, Plane 15, Plane 16), where Nerd Font
+    /// icons live.
+    fn isPrivateUse(cp: u21) bool {
+        return (cp >= 0xE000 and cp <= 0xF8FF) or
+            (cp >= 0xF0000 and cp <= 0xFFFFD) or
+            (cp >= 0x100000 and cp <= 0x10FFFD);
+    }
+
+    /// Skip synthetic FreeType emboldening for icon and box-drawing glyphs.
+    /// FT_GlyphSlot_Embolden thickens strokes by em/24, which collapses fine
+    /// gaps in Nerd Font icons (e.g. U+E62A) into solid blocks and misaligns
+    /// box borders. Real bold Nerd Fonts keep un-bolded icon outlines matching
+    /// Regular; ordinary text still gets synthetic bold when no bold face exists.
+    fn skipSyntheticBold(cp: u21) bool {
+        return isPrivateUse(cp) or
+            (cp >= 0x2500 and cp <= 0x257F) or
+            (cp >= 0x23FB and cp <= 0x23FE) or
+            cp == 0x2B58 or
+            (cp >= 0x2600 and cp <= 0x27BF);
+    }
+
     /// Glyph classes whose members must share one face. Mixed faces give
     /// adjacent characters different bearings and baseline offsets.
     fn singleFaceGlyph(cp: u21) bool {
@@ -1512,7 +1533,7 @@ pub const Face = struct {
         const load_flags: i32 = if (self.subpixel) c.FT_LOAD_TARGET_LCD else 0;
         if (c.FT_Load_Char(t, @intCast(cp), load_flags) != 0) return error.RenderFailed;
         const slot = t.*.glyph;
-        if (want_bold and !real_bold) c.FT_GlyphSlot_Embolden(slot);
+        if (want_bold and !real_bold and !skipSyntheticBold(cp)) c.FT_GlyphSlot_Embolden(slot);
         const render_mode: c.FT_Render_Mode = if (self.subpixel) c.FT_RENDER_MODE_LCD else c.FT_RENDER_MODE_NORMAL;
         if (c.FT_Render_Glyph(slot, render_mode) != 0) return error.RenderFailed;
 
@@ -1847,4 +1868,61 @@ test "Face setPixelSize scaling" {
     // Scale down
     try face.setPixelSize(12);
     try std.testing.expect(face.cell_h < initial_h);
+}
+
+test "synthetic bold skips Nerd Font icons and box drawing but keeps text" {
+    try std.testing.expect(Face.skipSyntheticBold(0xE62A)); // Windows Nerd icon
+    try std.testing.expect(Face.skipSyntheticBold(0xF013)); // Font Awesome gear
+    try std.testing.expect(Face.skipSyntheticBold(0xF0322)); // Plane 15 Material Design
+    try std.testing.expect(Face.skipSyntheticBold(0x100000)); // Plane 16 PUA
+    try std.testing.expect(Face.skipSyntheticBold(0x2500)); // Box drawing
+    try std.testing.expect(Face.skipSyntheticBold(0x257F));
+    try std.testing.expect(Face.skipSyntheticBold(0x23FB)); // IEC power
+    try std.testing.expect(Face.skipSyntheticBold(0x2B58));
+    try std.testing.expect(Face.skipSyntheticBold(0x2699)); // Gear symbol
+    try std.testing.expect(!Face.skipSyntheticBold('A'));
+    try std.testing.expect(!Face.skipSyntheticBold('a'));
+    try std.testing.expect(!Face.skipSyntheticBold(0x0410)); // Cyrillic
+    try std.testing.expect(!Face.skipSyntheticBold(0x4E2D)); // CJK
+
+    // End-to-end FreeType check when a font with U+E62A is installed:
+    // force synthetic bold (no real bold face) and verify U+E62A pixels stay
+    // identical between regular and bold while 'A' gets emboldened.
+    var lib: c.FT_Library = undefined;
+    if (c.FT_Init_FreeType(&lib) != 0) return;
+    defer _ = c.FT_Done_FreeType(lib);
+    var face = blk: {
+        for (PRIMARY_NERD_CANDIDATES) |p| {
+            if (Face.tryFace(lib, 20, p)) |f| break :blk f;
+        }
+        return;
+    };
+    defer _ = c.FT_Done_Face(face.face);
+    face.bold_tried = true; // disable sibling Bold lookup -> exercise synthetic path
+    if (c.FT_Get_Char_Index(face.face, 0xE62A) == 0) return;
+
+    var atlas = try atlas_mod.Atlas.init(std.testing.allocator, 512);
+    defer atlas.deinit(std.testing.allocator);
+
+    const icon_reg = try face.bake(&atlas, null, 0xE62A, .regular);
+    const icon_bold = try face.bake(&atlas, null, 0xE62A, .bold);
+    try std.testing.expectEqual(icon_reg.w, icon_bold.w);
+    try std.testing.expectEqual(icon_reg.h, icon_bold.h);
+    for (0..icon_reg.h) |row| {
+        const ra = atlas.pixels[@as(usize, icon_reg.y + row) * atlas.size + icon_reg.x ..][0..icon_reg.w];
+        const rb = atlas.pixels[@as(usize, icon_bold.y + row) * atlas.size + icon_bold.x ..][0..icon_bold.w];
+        try std.testing.expectEqualSlices(u8, ra, rb);
+    }
+
+    const txt_reg = try face.bake(&atlas, null, 'A', .regular);
+    const txt_bold = try face.bake(&atlas, null, 'A', .bold);
+    var sum_reg: u64 = 0;
+    for (0..txt_reg.h) |row| {
+        for (atlas.pixels[@as(usize, txt_reg.y + row) * atlas.size + txt_reg.x ..][0..txt_reg.w]) |px| sum_reg += px;
+    }
+    var sum_bold: u64 = 0;
+    for (0..txt_bold.h) |row| {
+        for (atlas.pixels[@as(usize, txt_bold.y + row) * atlas.size + txt_bold.x ..][0..txt_bold.w]) |px| sum_bold += px;
+    }
+    try std.testing.expect(sum_bold > sum_reg);
 }
