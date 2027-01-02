@@ -72,6 +72,8 @@ pub const core = struct {
     pub const SUBSURFACE_SET_DESYNC: u32 = 5;
     pub const SEAT_GET_KEYBOARD: u32 = 1;
     pub const SEAT_GET_POINTER: u32 = 0;
+    pub const KEYBOARD_RELEASE: u32 = 0;
+    pub const POINTER_RELEASE: u32 = 1;
 
     // wl_data_device_manager (stable ABI; we bind v3 max).
     // NOTE: document order, not alphabetical — create comes first.
@@ -509,6 +511,7 @@ pub const decoration = struct {
 pub const cursor_shape = struct {
     pub const version: c_int = 1;
     pub const MANAGER_GET_POINTER: u32 = 1;
+    pub const DEVICE_DESTROY: u32 = 0;
     pub const DEVICE_SET_SHAPE: u32 = 1;
     pub const SHAPE_DEFAULT: u32 = 1;
     pub const SHAPE_POINTER: u32 = 4;

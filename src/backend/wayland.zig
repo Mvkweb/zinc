@@ -1394,28 +1394,11 @@ pub fn App(comptime cfg: config_mod.Config) type {
                     self.want_seat_v,
                     @as(?*anyopaque, null),
                 ));
-                // Capabilities gate the pointer bind below: requesting a
-                // pointer the seat lacks is a fatal protocol error.
                 self.sll = SeatListener{
                     .capabilities = appOnSeatCaps,
                     .name = appOnSeatName,
                 };
                 _ = c.wl_proxy_add_listener(@ptrCast(self.seat), @ptrCast(&self.sll), @ptrCast(self));
-                self.keyboard = @ptrCast(c.wl_proxy_marshal_constructor(
-                    @ptrCast(self.seat),
-                    P.core.SEAT_GET_KEYBOARD,
-                    P.core.keyboard,
-                    @as(?*anyopaque, null),
-                ));
-                self.kbl = KeyboardListener{
-                    .keymap = appOnKeymap,
-                    .enter = appOnKbEnter,
-                    .leave = appOnKbLeave,
-                    .key = appOnKey,
-                    .modifiers = appOnModifiers,
-                    .repeat_info = appOnRepeatInfo,
-                };
-                _ = c.wl_proxy_add_listener(@ptrCast(self.keyboard), @ptrCast(&self.kbl), @ptrCast(self));
                 self.xkb_ctx = xkb_context_new(0);
                 self.initCompose();
             }
@@ -7186,9 +7169,52 @@ pub fn App(comptime cfg: config_mod.Config) type {
             _ = seat;
             const self: *Self = @ptrCast(@alignCast(data));
             self.seat_caps = caps;
-            // Pointer capability bit. Bound lazily: requesting a pointer the
-            // seat lacks is a fatal protocol error.
-            if (cfg.mouse and (caps & 1) != 0 and self.pointer == null and self.seat != null) {
+            // Input objects stop receiving events when their capability is lost.
+            if ((caps & 2) == 0) {
+                if (self.keyboard) |kb| {
+                    if (self.ctx.focused) self.leaveKeyboard() else self.repeatDisarm();
+                    if (self.xkb_state) |state| xkb_state_unref(state);
+                    if (self.xkb_map) |map| xkb_keymap_unref(map);
+                    self.xkb_state = null;
+                    self.xkb_map = null;
+                    if (self.want_seat_v >= 3) c.wl_proxy_marshal(@ptrCast(kb), P.core.KEYBOARD_RELEASE);
+                    c.wl_proxy_destroy(@ptrCast(kb));
+                    self.keyboard = null;
+                }
+            } else if (self.keyboard == null and self.seat != null) {
+                self.keyboard = @ptrCast(c.wl_proxy_marshal_constructor(
+                    @ptrCast(self.seat),
+                    P.core.SEAT_GET_KEYBOARD,
+                    P.core.keyboard,
+                    @as(?*anyopaque, null),
+                ));
+                self.kbl = KeyboardListener{
+                    .keymap = appOnKeymap,
+                    .enter = appOnKbEnter,
+                    .leave = appOnKbLeave,
+                    .key = appOnKey,
+                    .modifiers = appOnModifiers,
+                    .repeat_info = appOnRepeatInfo,
+                };
+                _ = c.wl_proxy_add_listener(@ptrCast(self.keyboard), @ptrCast(&self.kbl), @ptrCast(self));
+            }
+            if (!cfg.mouse) return;
+            if ((caps & 1) == 0) {
+                if (self.pointer) |ptr| {
+                    self.leavePointer();
+                    self.axis_has_v120 = false;
+                    self.axis_accum = 0;
+                    self.axis_notch_accum = 0;
+                    if (self.cursor_shape_dev) |dev| {
+                        c.wl_proxy_marshal(@ptrCast(dev), P.cursor_shape.DEVICE_DESTROY);
+                        c.wl_proxy_destroy(@ptrCast(dev));
+                        self.cursor_shape_dev = null;
+                    }
+                    if (self.want_seat_v >= 3) c.wl_proxy_marshal(@ptrCast(ptr), P.core.POINTER_RELEASE);
+                    c.wl_proxy_destroy(@ptrCast(ptr));
+                    self.pointer = null;
+                }
+            } else if (self.pointer == null and self.seat != null) {
                 self.pointer = @ptrCast(c.wl_proxy_marshal_constructor(
                     @ptrCast(self.seat),
                     P.core.SEAT_GET_POINTER,
@@ -7773,6 +7799,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             _ = serial;
             _ = surface;
             const self: *Self = @ptrCast(@alignCast(data));
+            self.leavePointer();
+        }
+
+        fn leavePointer(self: *Self) void {
             self.ptr_inside = false;
             self.cursor_shape = 0;
             self.sb_hover = false;
@@ -8895,6 +8925,10 @@ pub fn App(comptime cfg: config_mod.Config) type {
             _ = serial;
             _ = surface;
             const self: *Self = @ptrCast(@alignCast(data));
+            self.leaveKeyboard();
+        }
+
+        fn leaveKeyboard(self: *Self) void {
             self.repeatDisarm();
             self.ctx.setFocus(false);
             publishCwd(self.curCwd());
@@ -8968,7 +9002,6 @@ pub fn App(comptime cfg: config_mod.Config) type {
         }
 
         fn appOnKey(data: ?*anyopaque, kb: ?*P.Keyboard, serial: u32, time: u32, key: u32, key_state: u32) callconv(.c) void {
-            _ = kb;
             _ = time;
             const self: *Self = @ptrCast(@alignCast(data));
             self.markActivity();
@@ -8994,6 +9027,8 @@ pub fn App(comptime cfg: config_mod.Config) type {
             }
 
             self.handleSym(sym, keycode);
+            // Paste can dispatch seat changes while waiting for clipboard data.
+            if (self.keyboard != kb or self.xkb_state == null) return;
             // Arm repeat for keys configured to repeat in keymap.
             // Clipboard chords never repeat (would re-fire copy/paste).
             const is_clip_chord = (c_held and s_held) and (sym == 'C' or sym == 'c' or sym == 'V' or sym == 'v');
@@ -9019,6 +9054,7 @@ pub fn App(comptime cfg: config_mod.Config) type {
             _ = kb;
             _ = serial;
             const self: *Self = @ptrCast(@alignCast(data));
+            if (self.xkb_state == null) return;
             // group is depressed layout; latched/locked layouts track depressed here.
             const had_ctrl = self.ctrlHeld();
             const had_alt = self.currentMods().alt;
