@@ -2219,12 +2219,13 @@ pub fn Context(comptime cfg: config_mod.Config) type {
             }
             cell.dirty = true;
             if (wide) {
-                // Blank follower with pen bg; render/selection/reflow
-                // skip it via the prev-wide rule.
                 if (self.cursor_col + 1 < self.grid.cols) {
                     const fol = self.grid.at(self.cursor_col + 1, self.cursor_row);
                     fol.* = self.penBlank();
-                    fol.dirty = true;
+                    if (cell.attr.reverse) {
+                        fol.fg = fg;
+                        fol.attr.reverse = true;
+                    }
                 }
                 if (self.cursor_col + 2 < self.grid.cols) {
                     self.cursor_col += 2;
@@ -4239,6 +4240,21 @@ test "wide chars take follower cells" {
     try std.testing.expectEqual(@as(u32, 0x4E2D), ctx.grid.at(1, 1).rune);
     try std.testing.expectEqual(@as(u32, ' '), ctx.grid.at(2, 1).rune);
     try std.testing.expectEqual(@as(u32, 'b'), ctx.grid.at(3, 1).rune);
+}
+
+test "wide followers keep reverse video colors" {
+    var ctx = try Context(.{ .cols = 8, .rows = 4 }).init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.parse("\x1b[34;7m\xE4\xB8\xAD");
+    const lead = ctx.grid.at(0, 0);
+    const fol = ctx.grid.at(1, 0);
+    try std.testing.expect(fol.attr.reverse);
+    try std.testing.expectEqual(lead.fg, fol.fg);
+    try std.testing.expectEqual(@as(u32, ' '), fol.rune);
+
+    ctx.parse("\r\x1b[27;44m\xE4\xB8\xAD");
+    try std.testing.expect(!fol.attr.reverse);
+    try std.testing.expectEqual(lead.bg, fol.bg);
 }
 
 test "narrow overwrite clears wide lead" {
